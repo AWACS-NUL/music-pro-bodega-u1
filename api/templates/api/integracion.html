@@ -1,0 +1,182 @@
+{% extends 'bodega/base.html' %}
+
+{% block title %}Integración Bodega Aliada | Music Pro Bodega{% endblock %}
+
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-4">
+    <h3 class="mb-0"><i class="bi bi-arrow-left-right me-2"></i>Integración con Bodega Aliada</h3>
+    <span class="badge bg-secondary">API remota: {{ partner_url }}</span>
+</div>
+
+<div class="row g-4 mb-4">
+    <!-- 1) Catálogo externo -->
+    <div class="col-lg-6">
+        <div class="card shadow-sm h-100">
+            <div class="card-header fw-bold">1. Catálogo externo</div>
+            <div class="card-body">
+                <form method="post" class="row g-2">
+                    {% csrf_token %}
+                    <input type="hidden" name="accion" value="catalogo">
+                    <div class="col-8">
+                        <input type="text" name="nombre" class="form-control" placeholder="Filtrar por nombre (opcional)"
+                               value="{% if formulario.accion == 'catalogo' %}{{ formulario.nombre }}{% endif %}">
+                    </div>
+                    <div class="col-4 d-grid">
+                        <button class="btn btn-primary"><i class="bi bi-search me-1"></i>Consultar</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <!-- 2) Stock remoto por SKU -->
+    <div class="col-lg-6">
+        <div class="card shadow-sm h-100">
+            <div class="card-header fw-bold">2. Stock remoto por SKU</div>
+            <div class="card-body">
+                <form method="post" class="row g-2">
+                    {% csrf_token %}
+                    <input type="hidden" name="accion" value="stock">
+                    <div class="col-8">
+                        <input type="text" name="sku" class="form-control" placeholder="SKU" required
+                               value="{% if formulario.accion == 'stock' %}{{ formulario.sku }}{% endif %}">
+                    </div>
+                    <div class="col-4 d-grid">
+                        <button class="btn btn-primary"><i class="bi bi-box me-1"></i>Consultar</button>
+                    </div>
+                </form>
+                {% if stock %}
+                    <div class="alert alert-info mt-3 mb-0">
+                        <strong>{{ stock.sku }}</strong> {{ stock.nombre }}<br>
+                        Stock actual: <strong>{{ stock.stock_actual }}</strong>
+                        {% if stock.precio %}| Precio: ${{ stock.precio }}{% endif %}
+                    </div>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+
+    <!-- 3a) Enviar solicitud de transferencia -->
+    <div class="col-lg-6">
+        <div class="card shadow-sm h-100">
+            <div class="card-header fw-bold">3. Enviar solicitud de transferencia (POST)</div>
+            <div class="card-body">
+                <form method="post" class="row g-2">
+                    {% csrf_token %}
+                    <input type="hidden" name="accion" value="crear_solicitud">
+                    <div class="col-6">
+                        <label class="form-label small">Referencia externa</label>
+                        <input type="text" name="referencia_externa" class="form-control" maxlength="26" required
+                               value="{% if formulario.accion == 'crear_solicitud' %}{{ formulario.referencia_externa }}{% endif %}">
+                    </div>
+                    <div class="col-6">
+                        <label class="form-label small">Código sucursal</label>
+                        <input type="text" name="sucursal_codigo" class="form-control" maxlength="20" required
+                               value="{% if formulario.accion == 'crear_solicitud' %}{{ formulario.sucursal_codigo }}{% endif %}">
+                    </div>
+                    <div class="col-12">
+                        <label class="form-label small">Ítems (una línea por ítem: <code>SKU,cantidad</code>)</label>
+                        <textarea name="items" rows="3" class="form-control" placeholder="GT-001,2" required>{% if formulario.accion == 'crear_solicitud' %}{{ formulario.items }}{% endif %}</textarea>
+                    </div>
+                    <div class="col-12">
+                        <input type="text" name="observaciones" class="form-control" placeholder="Observaciones (opcional)"
+                               value="{% if formulario.accion == 'crear_solicitud' %}{{ formulario.observaciones }}{% endif %}">
+                    </div>
+                    <div class="col-12 d-grid">
+                        <button class="btn btn-success"><i class="bi bi-send me-1"></i>Enviar solicitud</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <!-- 3b) Consultar estado de una solicitud -->
+    <div class="col-lg-6">
+        <div class="card shadow-sm h-100">
+            <div class="card-header fw-bold">4. Consultar estado de solicitud (GET)</div>
+            <div class="card-body">
+                <form method="post" class="row g-2">
+                    {% csrf_token %}
+                    <input type="hidden" name="accion" value="consultar_solicitud">
+                    <div class="col-8">
+                        <input type="number" min="1" name="solicitud_id" class="form-control" placeholder="ID de la solicitud" required
+                               value="{% if formulario.accion == 'consultar_solicitud' %}{{ formulario.solicitud_id }}{% endif %}">
+                    </div>
+                    <div class="col-4 d-grid">
+                        <button class="btn btn-primary"><i class="bi bi-clipboard-check me-1"></i>Consultar</button>
+                    </div>
+                </form>
+                {% if solicitud %}
+                    <div class="alert alert-info mt-3 mb-0">
+                        Solicitud <strong>#{{ solicitud.id }}</strong> | Estado: <strong>{{ solicitud.estado }}</strong>
+                        {% if solicitud.referencia_externa %}| Ref: {{ solicitud.referencia_externa }}{% endif %}
+                        <ul class="mb-0 mt-2">
+                            {% for item in solicitud.items %}
+                                <li><code>{{ item.sku }}</code> x {{ item.cantidad }}</li>
+                            {% endfor %}
+                        </ul>
+                    </div>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+</div>
+
+{% if catalogo is not None %}
+<div class="card shadow-sm mb-4">
+    <div class="card-header fw-bold">Catálogo de la bodega aliada ({{ catalogo|length }} productos)</div>
+    <div class="table-responsive">
+        <table class="table table-sm table-hover align-middle mb-0">
+            <thead class="table-dark">
+                <tr><th>SKU</th><th>Nombre</th><th>Categoría</th><th class="text-end">Precio</th><th class="text-center">Stock</th></tr>
+            </thead>
+            <tbody>
+                {% for p in catalogo %}
+                <tr>
+                    <td><code>{{ p.sku|default:p.codigo }}</code></td>
+                    <td>{{ p.nombre }}</td>
+                    <td>{{ p.categoria }}</td>
+                    <td class="text-end">{{ p.precio|default:p.precio_unitario }}</td>
+                    <td class="text-center">{{ p.stock_actual }}</td>
+                </tr>
+                {% empty %}
+                <tr><td colspan="5" class="text-center text-muted">La bodega aliada no devolvió productos.</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endif %}
+
+<!-- Bitácora de integración -->
+<div class="card shadow-sm mb-4">
+    <div class="card-header fw-bold"><i class="bi bi-journal-text me-1"></i>Bitácora de integración (últimos 20 registros)</div>
+    <div class="table-responsive">
+        <table class="table table-sm table-hover align-middle mb-0">
+            <thead class="table-dark">
+                <tr><th>Fecha</th><th>Dirección</th><th>Servicio</th><th>Sistema remoto</th><th class="text-center">HTTP</th><th>Resumen</th></tr>
+            </thead>
+            <tbody>
+                {% for registro in bitacora %}
+                <tr class="{% if not registro.exitoso %}table-danger{% endif %}">
+                    <td class="text-nowrap">{{ registro.fecha|date:"d-m-Y H:i:s" }}</td>
+                    <td>
+                        {% if registro.direccion == 'entrante' %}
+                            <span class="badge bg-info text-dark">Entrante</span>
+                        {% else %}
+                            <span class="badge bg-warning text-dark">Saliente</span>
+                        {% endif %}
+                    </td>
+                    <td><code>{{ registro.servicio }}</code></td>
+                    <td>{{ registro.sistema_remoto }}</td>
+                    <td class="text-center">{{ registro.codigo_http }}</td>
+                    <td class="small">{{ registro.respuesta_resumen|truncatechars:120 }}</td>
+                </tr>
+                {% empty %}
+                <tr><td colspan="6" class="text-center text-muted">Aún no hay intercambios registrados.</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}

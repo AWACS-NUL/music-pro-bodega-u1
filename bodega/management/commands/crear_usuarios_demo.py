@@ -7,11 +7,13 @@ USUARIOS_DEMO = [
     # username, password, is_staff, is_superuser
     ('demo_admin', 'MusicPro2026!', True, True),
     ('demo_operador', 'MusicPro2026!', False, False),
+    # Usuario técnico con el que la bodega aliada consume nuestra API /api/v1/
+    ('partner_bodega', 'MusicPro2026!', False, False),
 ]
 
 
 class Command(BaseCommand):
-    help = 'Crea (o restablece) los usuarios de prueba demo_admin y demo_operador.'
+    help = 'Crea (o restablece) los usuarios de prueba demo_admin, demo_operador y partner_bodega.'
 
     def handle(self, *args, **options):
         for username, password, is_staff, is_superuser in USUARIOS_DEMO:

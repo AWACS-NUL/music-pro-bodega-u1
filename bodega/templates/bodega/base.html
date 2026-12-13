@@ -21,6 +21,7 @@
                 <a class="nav-link text-white" href="{% url 'bodega:despacho_lista' %}">Despachos</a>
                 <a class="nav-link text-white" href="{% url 'bodega:panel' %}">Inventario</a>
                 <a class="nav-link text-white" href="{% url 'bodega:movimiento' %}">Movimientos</a>
+                <a class="nav-link text-white" href="{% url 'integracion' %}"><i class="bi bi-arrow-left-right me-1"></i>Integración</a>
                 {% if user.is_staff %}
                     <a class="nav-link text-white" href="{% url 'bodega:usuario_lista' %}"><i class="bi bi-people me-1"></i>Gestión de Usuarios</a>
                 {% endif %}

@@ -10,6 +10,7 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/6.1/ref/settings/
 """
 
+import os
 from datetime import timedelta
 from pathlib import Path
 
@@ -169,3 +170,12 @@ SIMPLE_JWT = {
     'REFRESH_TOKEN_LIFETIME': timedelta(days=1),
     'AUTH_HEADER_TYPES': ('Bearer',),
 }
+
+
+# Integración con la bodega aliada (API Externa Bilateral /api/v1/)
+# Se leen desde variables de entorno; los valores por defecto sirven para pruebas locales
+# (la bodega aliada corriendo en el puerto 8001 de la misma máquina).
+
+PARTNER_API_URL = os.environ.get('PARTNER_API_URL', 'http://127.0.0.1:8001').rstrip('/')
+PARTNER_API_USER = os.environ.get('PARTNER_API_USER', 'partner_bodega')
+PARTNER_API_PASSWORD = os.environ.get('PARTNER_API_PASSWORD', 'MusicPro2026!')
