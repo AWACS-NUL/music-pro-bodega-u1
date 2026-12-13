@@ -27,6 +27,7 @@ def _guardar_productos(productos):
     with open(DATA_FILE, 'w', encoding='utf-8') as f:
         json.dump(productos, f, indent=2, ensure_ascii=False)
 
+@login_required
 def panel_inventario(request):
     productos = _cargar_productos()
     
@@ -56,6 +57,7 @@ def panel_inventario(request):
     }
     return render(request, 'bodega/inventario.html', contexto)
 
+@login_required
 def movimiento_mercaderia(request):
     productos = _cargar_productos()
     sucursales = [
