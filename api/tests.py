@@ -74,6 +74,22 @@ class ApiV0Tests(APITestCase):
         self.assertEqual(item['categoria_nombre'], 'Guitarras')
         self.assertEqual(item['marca_nombre'], 'Fender')
 
+    def test_catalogos(self):
+        self.assertEqual(self.client.get('/api/v0/catalogos/').status_code, 401)
+        self.autenticar('operador_test')
+        r = self.client.get('/api/v0/catalogos/')
+        self.assertEqual(r.status_code, 200)
+        for clave in ['categorias', 'marcas', 'proveedores', 'ubicaciones']:
+            self.assertIn(clave, r.data)
+        self.assertEqual(r.data['categorias'], [{'id': self.categoria.id, 'nombre': 'Guitarras'}])
+        self.assertEqual(r.data['marcas'][0]['nombre'], 'Fender')
+
+    def test_buscador_por_sku_o_nombre(self):
+        self.autenticar('operador_test')
+        self.assertEqual(self.client.get('/api/v0/products/?search=gt-001').data['count'], 1)
+        self.assertEqual(self.client.get('/api/v0/products/?search=strato').data['count'], 1)
+        self.assertEqual(self.client.get('/api/v0/products/?search=piano').data['count'], 0)
+
     def test_crud_completo(self):
         self.autenticar('admin_test')
         r = self.client.post('/api/v0/products/', self.datos_producto(), format='json')

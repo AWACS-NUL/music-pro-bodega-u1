@@ -3,12 +3,14 @@
 Sistema de bodega construido con Django 6, SQLite3 y Django REST Framework.
 
 - **Evaluación 3:** vistas web de la app `bodega` (login, CRUD de productos y despachos, gestión de usuarios).
-- **Evaluación 4:** API interna `/api/v0/` con autenticación JWT (app `api`).
+- **Evaluación 4:** API interna `/api/v0/` con autenticación JWT (app `api`), API externa bilateral
+  `/api/v1/`, frontend React (carpeta `frontend/`) y documentación en `docs/`.
 
 ## Requisitos
 
 - Python 3.12
 - pip
+- Node.js 20 o superior (incluye npm), solo para el frontend React
 
 ## Instalación
 
@@ -70,7 +72,8 @@ Todas las rutas, salvo login y refresh, exigen el encabezado `Authorization: Bea
 | POST   | `/api/v0/auth/login/`         | 200, 400, 401         |
 | POST   | `/api/v0/auth/refresh/`       | 200, 400, 401         |
 | GET    | `/api/v0/auth/me/`            | 200, 401              |
-| GET    | `/api/v0/products/`           | 200, 401 (paginado de 25, `?page=N`) |
+| GET    | `/api/v0/catalogos/`          | 200, 401 (categorías, marcas, proveedores y ubicaciones, máx. 100 c/u) |
+| GET    | `/api/v0/products/`           | 200, 401 (paginado de 25, `?page=N`, buscador `?search=<sku o nombre>`) |
 | POST   | `/api/v0/products/`           | 201, 400, 401         |
 | GET    | `/api/v0/products/<id>/`      | 200, 401, 404         |
 | PUT    | `/api/v0/products/<id>/`      | 200, 400, 401, 404    |
@@ -167,3 +170,58 @@ python manage.py runserver
 
 Prueba local sin compañero: levantar una segunda instancia con `python manage.py runserver 8001`
 y el panel consumirá nuestra propia API como si fuera la bodega aliada.
+
+## Frontend React (Evaluación 4)
+
+Aplicación React + Vite en la carpeta `frontend/` que consume la API interna `/api/v0/`.
+
+```powershell
+# Terminal 1: backend
+python manage.py runserver
+
+# Terminal 2: frontend
+cd frontend
+npm install
+npm run dev
+```
+
+Abrir <http://localhost:5173/> e ingresar con `demo_admin` o `demo_operador` (clave `MusicPro2026!`).
+Para generar la versión de producción: `npm run build` (queda en `frontend/dist/`).
+
+La URL de la API se configura en `frontend/.env`:
+
+```
+VITE_API_URL=http://127.0.0.1:8000/api/v0
+```
+
+| Archivo | Responsabilidad |
+|---------|-----------------|
+| `src/services/api.js` | Cliente HTTP centralizado: guarda `access`/`refresh` en localStorage, agrega `Authorization: Bearer`, renueva el token una vez ante un 401 y, si falla, cierra la sesión con el mensaje "Sesión expirada, vuelve a iniciar sesión" |
+| `src/App.jsx` | Muestra Login o la aplicación según haya sesión |
+| `src/components/Login.jsx` | `POST /auth/login/`, alerta de credenciales inválidas (401) |
+| `src/components/Navbar.jsx` | Usuario y rol desde `GET /auth/me/`, botón Cerrar sesión |
+| `src/components/Productos.jsx` | Listado paginado (total, página, Anterior/Siguiente con `next`/`previous`), buscador por SKU o nombre y DELETE con alerta de acceso denegado (403) |
+| `src/components/FilaProducto.jsx` | Edición rápida de stock con `PATCH` |
+| `src/components/BuscarPorId.jsx` | `GET /products/<id>/` con mensaje "Producto inexistente" (404) |
+| `src/components/FormularioProducto.jsx` | Crear (`POST`) y editar (`PUT`) con `<select>` de `/catalogos/` y errores por campo (400) |
+
+Los errores de red y HTTP 500 se muestran con un mensaje amigable, sin trazas técnicas.
+
+## Documentación (`docs/`)
+
+| Archivo | Contenido |
+|---------|-----------|
+| `E4_Documentacion_CRUD_Products_API_v0.xlsx` | Hojas `API v0 - CRUD` (endpoints con JSON reales) y `Pruebas v0` (P01 a P11 y casos extra) |
+| `E4_Documentacion_Integracion_API_v1.xlsx` | Hojas `Serv. Proveedor (Publicados)` y `Servicios Cliente (Consumidos)` |
+| `Bitacora_Uso_IA_EV4.md` | Herramientas de IA, prompts y validaciones realizadas |
+| `generar_documentacion.py` | Script que regenera los dos Excel |
+
+Los Excel se regeneran con `python docs/generar_documentacion.py`. El script ejecuta cada endpoint
+sobre la base real con los usuarios demo, dentro de una transacción que se revierte al final,
+así que no deja productos, órdenes ni registros de bitácora nuevos.
+
+## Pruebas
+
+```powershell
+python manage.py test api
+```

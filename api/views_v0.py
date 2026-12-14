@@ -5,7 +5,8 @@ Rutas:
     POST   /api/v0/auth/login/        -> obtiene access + refresh (AllowAny)
     POST   /api/v0/auth/refresh/      -> renueva el access token (AllowAny)
     GET    /api/v0/auth/me/           -> datos del usuario autenticado
-    GET    /api/v0/products/          -> listado paginado (25 por página)
+    GET    /api/v0/catalogos/         -> categorías, marcas, proveedores y ubicaciones (máx. 100 c/u)
+    GET    /api/v0/products/          -> listado paginado (25 por página), ?search=<sku o nombre>
     POST   /api/v0/products/          -> crear producto
     GET    /api/v0/products/<id>/     -> detalle
     PUT    /api/v0/products/<id>/     -> reemplazo completo
@@ -14,7 +15,7 @@ Rutas:
 
 Códigos HTTP usados: 200, 201, 204, 400, 401, 403, 404, 409.
 """
-from django.db.models import ProtectedError
+from django.db.models import ProtectedError, Q
 from django.shortcuts import get_object_or_404
 from rest_framework import status
 from rest_framework.pagination import PageNumberPagination
@@ -23,7 +24,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
-from bodega.models import Producto
+from bodega.models import Categoria, Marca, Producto, Proveedor, UbicacionFisica
 from .serializers import ProductoAPISerializer
 
 
@@ -66,6 +67,36 @@ class MeView(APIView):
         }, status=status.HTTP_200_OK)
 
 
+# ==================== CATÁLOGOS (apoyo al frontend React) ====================
+
+# Máximo de registros por catálogo: los <select> del formulario no necesitan más
+LIMITE_CATALOGO = 100
+
+
+class CatalogosView(APIView):
+    """
+    GET /api/v0/catalogos/: IDs y nombres de las tablas relacionadas con Producto.
+    El formulario React los usa para llenar sus <select> y así enviar
+    IDs válidos en categoria, marca, proveedor_principal y ubicacion (evita 400 por FK).
+    """
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        categorias = Categoria.objects.order_by('nombre')[:LIMITE_CATALOGO]
+        marcas = Marca.objects.order_by('nombre')[:LIMITE_CATALOGO]
+        proveedores = Proveedor.objects.order_by('razon_social')[:LIMITE_CATALOGO]
+        # select_related('zona') porque el nombre de la ubicación incluye el código de zona
+        ubicaciones = (UbicacionFisica.objects.select_related('zona')
+                       .order_by('zona__codigo_zona', 'pasillo', 'estante', 'nivel')[:LIMITE_CATALOGO])
+
+        return Response({
+            'categorias': [{'id': c.id, 'nombre': c.nombre} for c in categorias],
+            'marcas': [{'id': m.id, 'nombre': m.nombre} for m in marcas],
+            'proveedores': [{'id': p.id, 'nombre': p.razon_social} for p in proveedores],
+            'ubicaciones': [{'id': u.id, 'nombre': str(u)} for u in ubicaciones],
+        }, status=status.HTTP_200_OK)
+
+
 # ==================== CRUD PRODUCTOS ====================
 
 def productos_base():
@@ -84,6 +115,11 @@ class ProductoListCreateView(APIView):
 
     def get(self, request):
         productos = productos_base()
+
+        # Buscador opcional: SKU exacto (usa el índice UNIQUE) o parte del nombre
+        busqueda = request.query_params.get('search', '').strip()
+        if busqueda:
+            productos = productos.filter(Q(codigo__iexact=busqueda) | Q(nombre__icontains=busqueda))
 
         paginador = PageNumberPagination()  # usa PAGE_SIZE = 25 de settings
         pagina = paginador.paginate_queryset(productos, request, view=self)
