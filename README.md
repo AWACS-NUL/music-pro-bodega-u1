@@ -72,13 +72,36 @@ Todas las rutas, salvo login y refresh, exigen el encabezado `Authorization: Bea
 | POST   | `/api/v0/auth/login/`         | 200, 400, 401         |
 | POST   | `/api/v0/auth/refresh/`       | 200, 400, 401         |
 | GET    | `/api/v0/auth/me/`            | 200, 401              |
-| GET    | `/api/v0/catalogos/`          | 200, 401 (categorías, marcas, proveedores y ubicaciones, máx. 100 c/u) |
+| GET    | `/api/v0/catalogos/`          | 200, 401 (categorías, marcas, proveedores, ubicaciones y sucursales, máx. 100 c/u) |
 | GET    | `/api/v0/products/`           | 200, 401 (paginado de 25, `?page=N`, buscador `?search=<sku o nombre>`) |
 | POST   | `/api/v0/products/`           | 201, 400, 401         |
 | GET    | `/api/v0/products/<id>/`      | 200, 401, 404         |
 | PUT    | `/api/v0/products/<id>/`      | 200, 400, 401, 404    |
 | PATCH  | `/api/v0/products/<id>/`      | 200, 400, 401, 404    |
 | DELETE | `/api/v0/products/<id>/`      | 204, 401, 403 (no staff), 404, 409 (tiene despachos) |
+
+`GET /api/v0/auth/me/` devuelve `id`, `username`, `email`, `first_name`, `last_name`,
+`rol` (`administrador` si `is_superuser`, `supervisor` si `is_staff`, si no `operador`), `is_staff` e `is_superuser`.
+
+### Endpoints de operación de la SPA (`api/views_operacion.py`)
+
+Niveles: **Operador** (autenticado) < **Supervisor** (`is_staff`) < **Administrador** (`is_superuser`).
+Si el usuario no alcanza el nivel, la respuesta es 403 (permisos en `api/permisos.py`).
+
+| Método | Ruta | Nivel | Respuestas | Descripción |
+|--------|------|-------|------------|-------------|
+| GET    | `/api/v0/dashboard/` | Operador | 200, 401 | `total_productos`, `productos_stock_critico` (stock ≤ mínimo), `ordenes_pendientes`, `total_usuarios`, `total_integraciones` y los 8 `productos_criticos` |
+| GET    | `/api/v0/despachos/` | Operador | 200, 401 | Órdenes paginadas (25), filtro `?estado=PENDIENTE` |
+| POST   | `/api/v0/despachos/` | Operador | 201, 400, 401, 409 | `{numero_guia?, sucursal_destino, items: [{sku, cantidad}]}`; queda `PENDIENTE`, sin descontar stock |
+| GET    | `/api/v0/despachos/<id>/` | Operador | 200, 401, 404 | Orden con sus ítems |
+| POST   | `/api/v0/despachos/<id>/despachar/` | Supervisor | 200, 400 (falta stock), 401, 403, 404, 409 (no está pendiente) | Descuenta `stock_actual` en `transaction.atomic()` y pasa la orden a `DESPACHADO` |
+| GET    | `/api/v0/integracion/bitacora/` | Supervisor | 200, 401, 403 | Últimos 25 registros de la bitácora y `partner_api_url` |
+| POST   | `/api/v0/integracion/ejecutar/` | Supervisor | 200, 400, 401, 403, 502 | `{accion: catalogo\|stock\|solicitar\|estado, ...}` delegado en `ClienteBodegaAliada`; 502 si la aliada falla o está caída (nunca 500) |
+| GET    | `/api/v0/usuarios/` | Administrador | 200, 401, 403 | Cuentas paginadas (25), `?search=` |
+| POST   | `/api/v0/usuarios/` | Administrador | 201, 400, 401, 403, 409 | `create_user` (hash PBKDF2) con los validadores de contraseña de Django |
+| PATCH  | `/api/v0/usuarios/<id>/` | Administrador | 200, 400, 401, 403, 404 | Cambia `rol` y/o `is_active`; un administrador no puede desactivarse ni quitarse el rol a sí mismo |
+
+> El modelo `OrdenDespacho` usa el estado `DESPACHADO` (no `DESPACHADA`), por eso el endpoint usa ese valor.
 
 Duración de tokens: access 60 minutos, refresh 1 día.
 
@@ -171,9 +194,11 @@ python manage.py runserver
 Prueba local sin compañero: levantar una segunda instancia con `python manage.py runserver 8001`
 y el panel consumirá nuestra propia API como si fuera la bodega aliada.
 
-## Frontend React (Evaluación 4)
+## Frontend React: SPA unificada (Evaluación 4)
 
-Aplicación React + Vite en la carpeta `frontend/` que consume la API interna `/api/v0/`.
+Aplicación React + Vite en `frontend/` que concentra **toda** la operación técnica (Dashboard,
+Inventario, Despachos, Integración B2B y Usuarios) consumiendo solo la API interna `/api/v0/`.
+Las vistas web de `/bodega/` siguen existiendo sin cambios.
 
 ```powershell
 # Terminal 1: backend
@@ -187,25 +212,41 @@ npm run dev
 
 Abrir <http://localhost:5173/> e ingresar con `demo_admin` o `demo_operador` (clave `MusicPro2026!`).
 Para generar la versión de producción: `npm run build` (queda en `frontend/dist/`).
+La URL de la API se configura en `frontend/.env` (`VITE_API_URL=http://127.0.0.1:8000/api/v0`).
 
-La URL de la API se configura en `frontend/.env`:
+### Navegación y permisos
 
-```
-VITE_API_URL=http://127.0.0.1:8000/api/v0
-```
+La sección activa vive en el hash de la URL (`#/dashboard`, `#/productos?buscar=SKU`, `#/despachos`,
+`#/integracion`, `#/usuarios`), sin librería de router. `src/config/secciones.js` define el rol mínimo
+de cada sección: el Sidebar solo muestra las permitidas y, si alguien escribe a mano una sección
+superior a su rol, `App.jsx` muestra el aviso **"Nivel de acceso insuficiente"**. El backend vuelve a
+validar cada petición (403), así que ocultar un enlace no es la única barrera.
+
+| Sección | Operador | Supervisor | Administrador |
+|---------|:--------:|:----------:|:-------------:|
+| Dashboard | ✓ | ✓ | ✓ |
+| Inventario (CRUD productos) | ✓ (DELETE → 403) | ✓ | ✓ |
+| Despachos (crear / ver) | ✓ | ✓ | ✓ |
+| Procesar despacho | — | ✓ | ✓ |
+| Integración B2B | — | ✓ | ✓ |
+| Usuarios | — | — | ✓ |
+
+### Estructura de `frontend/src/`
 
 | Archivo | Responsabilidad |
 |---------|-----------------|
-| `src/services/api.js` | Cliente HTTP centralizado: guarda `access`/`refresh` en localStorage, agrega `Authorization: Bearer`, renueva el token una vez ante un 401 y, si falla, cierra la sesión con el mensaje "Sesión expirada, vuelve a iniciar sesión" |
-| `src/App.jsx` | Muestra Login o la aplicación según haya sesión |
-| `src/components/Login.jsx` | `POST /auth/login/`, alerta de credenciales inválidas (401) |
-| `src/components/Navbar.jsx` | Usuario y rol desde `GET /auth/me/`, botón Cerrar sesión |
-| `src/components/Productos.jsx` | Listado paginado (total, página, Anterior/Siguiente con `next`/`previous`), buscador por SKU o nombre y DELETE con alerta de acceso denegado (403) |
-| `src/components/FilaProducto.jsx` | Edición rápida de stock con `PATCH` |
-| `src/components/BuscarPorId.jsx` | `GET /products/<id>/` con mensaje "Producto inexistente" (404) |
-| `src/components/FormularioProducto.jsx` | Crear (`POST`) y editar (`PUT`) con `<select>` de `/catalogos/` y errores por campo (400) |
-
-Los errores de red y HTTP 500 se muestran con un mensaje amigable, sin trazas técnicas.
+| `services/api.js` | Cliente HTTP centralizado: tokens en localStorage, `Authorization: Bearer`, renovación única ante 401, mensajes amigables (400, 403, 404, 409, 502, red/500) y una función por endpoint |
+| `config/secciones.js` | Secciones, niveles jerárquicos y `tieneAcceso(usuario, seccion)` |
+| `hooks/useRutaHash.js` | Navegación por hash (`navegar('productos', {buscar: 'SKU'})`) |
+| `App.jsx` | Login o layout; elige la vista según el hash y valida el nivel de acceso |
+| `layout/Sidebar.jsx` | Menú lateral fijo agrupado por nivel (Operación / Supervisión / Administración) |
+| `layout/Header.jsx` | Barra de telemetría: sección, API, inicio de sesión, reloj, minutos restantes del JWT, usuario y rol |
+| `components/` | `Login`, `Alerta`, `Badge`/`BadgeEstado`, `Paginacion`, `AccesoDenegado` |
+| `views/Dashboard.jsx` | KPIs en vivo (refresco cada 30 s) y tabla de stock crítico con acceso directo al producto |
+| `views/productos/` | CRUD de productos: listado paginado y buscador, consulta por ID (404), crear/editar con errores 400 por campo, PATCH rápido de stock y DELETE (403 para operador) |
+| `views/despachos/` | Órdenes paginadas con filtro por estado, detalle desplegable, modal de creación con varios ítems y botón "Procesar despacho" (solo Supervisor/Administrador) |
+| `views/IntegracionB2B.jsx` | Las 4 operaciones contra la bodega aliada y la bitácora en vivo (refresco cada 10 s, filtro entrante/saliente) |
+| `views/Usuarios.jsx` | Tabla de cuentas, alta con contraseña segura, cambio de rol y activación/desactivación lógica |
 
 ## Documentación (`docs/`)
 

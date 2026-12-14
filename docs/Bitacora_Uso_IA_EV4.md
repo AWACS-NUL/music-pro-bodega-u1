@@ -37,6 +37,12 @@ Resumen de las instrucciones principales entregadas a la IA, en orden.
 5. **Documentación.** "Genera los Excel con `openpyxl` usando respuestas reales del proyecto, no
    inventadas, y documenta en esta bitácora las validaciones realizadas."
 
+6. **SPA unificada.** "Unifica toda la operación (Dashboard, Inventario, Despachos, Integración
+   B2B y Usuarios) en la app React con navegación y permisos según el rol (Operador, Supervisor,
+   Administrador). Amplía `/api/v0/` con dashboard, despachos (crear y despachar descontando stock
+   en `transaction.atomic()`), puente de integración hacia `ClienteBodegaAliada` y gestión de
+   usuarios solo para administradores, sin romper `/api/v0/`, `/api/v1/` ni `/bodega/`."
+
 Restricción transversal en todos los prompts: código claro, explícito y defendible oralmente,
 sin romper las rutas web de la Evaluación 3.
 
@@ -104,11 +110,35 @@ sin romper las rutas web de la Evaluación 3.
 - Se reemplazó el host interno `testserver` del cliente de pruebas por `http://127.0.0.1:8000` en
   las URL `next` documentadas.
 
+### 3.6 SPA unificada y endpoints de operación
+
+- **Estado real del modelo:** el requerimiento hablaba de `DESPACHADA`, pero `OrdenDespacho.ESTADOS`
+  define `DESPACHADO`. Se usó el valor del modelo para no crear un estado que las vistas web y
+  `/api/v1/` no reconocen.
+- **Despacho todo o nada:** primero se valida el stock de **todas** las líneas y recién después se
+  descuenta con `F('stock_actual') - cantidad`, dentro de `transaction.atomic()`. Si un SKU
+  aparece dos veces en la orden se suman sus cantidades antes de validar. Despachar una orden que
+  ya no está `PENDIENTE` devuelve 409 para impedir descontar el stock dos veces.
+- **Rendimiento:** se midieron las consultas del dashboard sobre la base real (1.000.022 productos):
+  `COUNT(*)` ≈ 13 ms, stock crítico con `F('stock_minimo')` ≈ 65 ms, top 8 críticos ≈ 67 ms.
+  El listado de despachos (≈100.000 órdenes) se ordena por `-id` (clave primaria) y pagina de 25.
+- **Errores de la aliada:** `POST /integracion/ejecutar/` devuelve **502 Bad Gateway** cuando la
+  bodega aliada falla o está caída: nuestra API funcionó, el fallo es del sistema remoto. El
+  cliente React muestra el mensaje controlado de `error`, nunca un 500.
+- **Usuarios:** la contraseña pasa por `validate_password` (validadores de `settings.py`, mensajes
+  en español) y se crea con `create_user`, que guarda el hash PBKDF2. Se verificó en las pruebas
+  que el campo `password` empieza con `pbkdf2_sha256$`. Un administrador no puede desactivarse ni
+  quitarse el rol a sí mismo (400).
+- **Permisos en dos capas:** el frontend oculta las secciones según el rol y muestra "Nivel de
+  acceso insuficiente" si se escribe la URL a mano; el backend vuelve a validar con las clases
+  `EsSupervisor` y `EsAdministrador` (403). Se comprobó en el navegador con `demo_operador`
+  entrando a `#/usuarios`.
+
 ## 4. Verificación final
 
 | Verificación | Resultado |
 |--------------|-----------|
-| `python manage.py test api` | 25 pruebas, todas OK |
+| `python manage.py test api` | 38 pruebas, todas OK (25 originales + 13 de los endpoints de operación) |
 | `npm run build` (en `frontend/`) | Compila sin errores |
 | `python docs/generar_documentacion.py` | 14 de 14 casos aprobados (P01 a P11 más 3 extra) |
 | Rutas web de la Evaluación 3 (`/bodega/...`) | Sin cambios; cubiertas por pruebas de redirección a login |
