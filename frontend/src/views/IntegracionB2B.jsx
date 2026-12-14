@@ -5,9 +5,26 @@ import { ejecutarIntegracion, obtenerBitacora } from '../services/api.js'
 
 const SEGUNDOS_REFRESCO = 10
 const formatoHora = new Intl.DateTimeFormat('es-CL', { dateStyle: 'short', timeStyle: 'medium' })
+const formatoCLP = new Intl.NumberFormat('es-CL', { style: 'currency', currency: 'CLP', maximumFractionDigits: 0 })
+
+/** Modalidades de pago: valor que espera el backend, texto del selector y endpoint de BeatPay. */
+const MODALIDADES = {
+  saliente: { texto: 'Transferencia desde cuenta propia', endpoint: 'POST /api/v1/transferencias/' },
+  entrante: { texto: 'Transferencia entrante', endpoint: 'POST /api/v1/transferencias/entrantes/' },
+}
+
+/** Identificador externo sugerido (único por segundo): MP-AAAAMMDD-HHMMSS */
+function nuevoIdentificador() {
+  const ahora = new Date()
+  const dos = (n) => String(n).padStart(2, '0')
+  return `MP-${ahora.getFullYear()}${dos(ahora.getMonth() + 1)}${dos(ahora.getDate())}` +
+    `-${dos(ahora.getHours())}${dos(ahora.getMinutes())}${dos(ahora.getSeconds())}`
+}
+
+const PAGO_INICIAL = { modo: 'saliente', cuenta_destino: '', monto: '', identificador_externo: '', descripcion: '' }
 
 /**
- * Integración bilateral con la bodega aliada (solo Supervisor/Administrador).
+ * Integración B2B con BeatPay Virtual (pagos y transferencias) - solo Supervisor/Administrador.
  * Las 4 operaciones pasan por POST /api/v0/integracion/ejecutar/, que delega en
  * ClienteBodegaAliada (requests + JWT Bearer). La bitácora se refresca cada 10 s.
  */
@@ -20,10 +37,9 @@ export default function IntegracionB2B() {
   const [mensaje, setMensaje] = useState({ tipo: '', texto: '' })
 
   // Campos de los 4 formularios
-  const [nombre, setNombre] = useState('')
-  const [sku, setSku] = useState('')
-  const [solicitud, setSolicitud] = useState({ referencia_externa: '', sucursal_codigo: '', observaciones: '', items: 'GT-001,1' })
-  const [solicitudId, setSolicitudId] = useState('')
+  const [cuentaId, setCuentaId] = useState('')
+  const [pago, setPago] = useState({ ...PAGO_INICIAL, identificador_externo: nuevoIdentificador() })
+  const [transferenciaId, setTransferenciaId] = useState('')
 
   useEffect(() => {
     cargarBitacora()
@@ -39,18 +55,6 @@ export default function IntegracionB2B() {
     }
   }
 
-  /** Convierte el texto "SKU,cantidad" (una línea por ítem) en la lista del contrato v1. */
-  function leerItems(texto) {
-    return texto
-      .split('\n')
-      .map((linea) => linea.trim())
-      .filter(Boolean)
-      .map((linea) => {
-        const [skuItem = '', cantidad = ''] = linea.split(',').map((parte) => parte.trim())
-        return { sku: skuItem, cantidad: Number(cantidad) || 0 }
-      })
-  }
-
   async function ejecutar(evento, datos) {
     evento.preventDefault()
     setEjecutando(datos.accion)
@@ -59,10 +63,15 @@ export default function IntegracionB2B() {
     try {
       const respuesta = await ejecutarIntegracion(datos)
       setResultado(respuesta)
-      setMensaje({ tipo: 'exito', texto: `Bodega aliada respondió HTTP ${respuesta.status_remoto}.` })
+      setMensaje({ tipo: 'exito', texto: `BeatPay Virtual respondió HTTP ${respuesta.status_remoto}.` })
+      if (datos.accion === 'transferir') {
+        // El ID del movimiento creado queda listo para consultar su estado
+        if (respuesta.data?.id) setTransferenciaId(String(respuesta.data.id))
+        setPago({ ...PAGO_INICIAL, modo: pago.modo, identificador_externo: nuevoIdentificador() })
+      }
     } catch (error) {
       if (error.status === 502) {
-        // Error controlado: la aliada respondió con error o no respondió (status_remoto 0)
+        // Error controlado: BeatPay respondió con error o no respondió (status_remoto 0)
         setResultado(error.data)
         setMensaje({ tipo: 'error', texto: `${error.message} (HTTP 502)` })
       } else if (error.status === 400 && error.data) {
@@ -80,6 +89,8 @@ export default function IntegracionB2B() {
   const errorDe = (campo) =>
     errores[campo] ? <small className="error-campo">{[].concat(errores[campo]).join(' ')}</small> : null
 
+  const cambiarPago = (campo) => (e) => setPago({ ...pago, [campo]: e.target.value })
+
   function boton(accion, texto) {
     return (
       <button type="submit" className="boton boton-primario" disabled={Boolean(ejecutando)}>
@@ -92,80 +103,83 @@ export default function IntegracionB2B() {
     <>
       <div className="barra-estado">
         <span>
-          Bodega aliada: <span className="mono">{bitacora.partner_api_url || '—'}</span> · autenticación JWT Bearer
+          BeatPay Virtual: <span className="mono">{bitacora.partner_api_url || '—'}</span> · autenticación JWT Bearer
         </span>
       </div>
 
       <Alerta tipo={mensaje.tipo} mensaje={mensaje.texto} alCerrar={() => setMensaje({ tipo: '', texto: '' })} />
 
       <section className="operaciones">
-        <form className="tarjeta operacion" onSubmit={(e) => ejecutar(e, { accion: 'catalogo', nombre })}>
-          <span className="operacion-metodo mono">GET /api/v1/productos/</span>
-          <h2>Catálogo externo</h2>
-          <label>
-            Filtrar por nombre (opcional)
-            <input value={nombre} onChange={(e) => setNombre(e.target.value)} placeholder="Ej: guitarra" />
-          </label>
-          {boton('catalogo', 'Consultar catálogo')}
+        <form className="tarjeta operacion" onSubmit={(e) => ejecutar(e, { accion: 'cuenta_propia' })}>
+          <span className="operacion-metodo mono">GET /api/v1/cuentas/propia/ + /saldo/</span>
+          <h2>Cuenta y Saldo Propio</h2>
+          <p className="nota">Consulta la cuenta asignada a MusicPro en BeatPay y su saldo disponible en CLP.</p>
+          {boton('cuenta_propia', 'Consultar cuenta y saldo')}
         </form>
 
-        <form className="tarjeta operacion" onSubmit={(e) => ejecutar(e, { accion: 'stock', sku })}>
-          <span className="operacion-metodo mono">GET /api/v1/productos/stock/?sku=</span>
-          <h2>Stock por SKU</h2>
+        <form className="tarjeta operacion" onSubmit={(e) => ejecutar(e, { accion: 'validar_cuenta', cuenta_id: cuentaId })}>
+          <span className="operacion-metodo mono">GET /api/v1/cuentas/validacion/?id=</span>
+          <h2>Validar Cuenta Destino</h2>
           <label>
-            SKU remoto *
-            <input className={`mono ${errores.sku ? 'invalido' : ''}`} value={sku} onChange={(e) => setSku(e.target.value)} />
-            {errorDe('sku')}
+            ID de cuenta *
+            <input className={`mono ${errores.cuenta_id ? 'invalido' : ''}`} value={cuentaId} maxLength={64}
+                   onChange={(e) => setCuentaId(e.target.value)} placeholder="Ej: CTA-0002" />
+            {errorDe('cuenta_id')}
           </label>
-          {boton('stock', 'Consultar stock')}
+          {boton('validar_cuenta', 'Validar')}
         </form>
 
-        <form
-          className="tarjeta operacion"
-          onSubmit={(e) => ejecutar(e, { accion: 'solicitar', ...solicitud, items: leerItems(solicitud.items) })}
-        >
-          <span className="operacion-metodo mono">POST /api/v1/solicitudes-productos/</span>
-          <h2>Enviar solicitud</h2>
+        <form className="tarjeta operacion" onSubmit={(e) => ejecutar(e, { accion: 'transferir', ...pago })}>
+          <span className="operacion-metodo mono">{MODALIDADES[pago.modo].endpoint}</span>
+          <h2>Registrar Pago / Transferencia B2B</h2>
+          <label>
+            Modalidad *
+            <select value={pago.modo} className={errores.modo ? 'invalido' : ''} onChange={cambiarPago('modo')}>
+              {Object.entries(MODALIDADES).map(([valor, { texto }]) => (
+                <option key={valor} value={valor}>{texto}</option>
+              ))}
+            </select>
+            {errorDe('modo')}
+          </label>
           <div className="grilla-2">
             <label>
-              Referencia externa *
-              <input value={solicitud.referencia_externa} maxLength={26}
-                     className={errores.referencia_externa ? 'invalido' : ''}
-                     onChange={(e) => setSolicitud({ ...solicitud, referencia_externa: e.target.value })} />
-              {errorDe('referencia_externa')}
+              Cuenta destino *
+              <input className={`mono ${errores.cuenta_destino ? 'invalido' : ''}`} value={pago.cuenta_destino}
+                     maxLength={64} onChange={cambiarPago('cuenta_destino')} />
+              {errorDe('cuenta_destino')}
             </label>
             <label>
-              Código sucursal *
-              <input value={solicitud.sucursal_codigo} maxLength={20}
-                     className={errores.sucursal_codigo ? 'invalido' : ''}
-                     onChange={(e) => setSolicitud({ ...solicitud, sucursal_codigo: e.target.value })} />
-              {errorDe('sucursal_codigo')}
+              Monto CLP *
+              <input type="number" min="1" step="1" className={`mono ${errores.monto ? 'invalido' : ''}`}
+                     value={pago.monto} onChange={cambiarPago('monto')} />
+              {errorDe('monto')}
             </label>
           </div>
           <label>
-            Ítems (una línea por ítem: SKU,cantidad) *
-            <textarea rows="3" className={`mono ${errores.items ? 'invalido' : ''}`} value={solicitud.items}
-                      onChange={(e) => setSolicitud({ ...solicitud, items: e.target.value })} />
-            {errorDe('items')}
+            Identificador externo *
+            <input className={`mono ${errores.identificador_externo ? 'invalido' : ''}`} maxLength={64}
+                   value={pago.identificador_externo} onChange={cambiarPago('identificador_externo')} />
+            {errorDe('identificador_externo')}
           </label>
           <label>
-            Observaciones
-            <input value={solicitud.observaciones}
-                   onChange={(e) => setSolicitud({ ...solicitud, observaciones: e.target.value })} />
+            Descripción
+            <input value={pago.descripcion} maxLength={200} onChange={cambiarPago('descripcion')}
+                   placeholder="Ej: Pago orden de despacho G-15" />
           </label>
-          {boton('solicitar', 'Enviar solicitud')}
+          {boton('transferir', 'Registrar transferencia')}
         </form>
 
-        <form className="tarjeta operacion" onSubmit={(e) => ejecutar(e, { accion: 'estado', solicitud_id: solicitudId })}>
-          <span className="operacion-metodo mono">GET /api/v1/solicitudes-productos/&lt;id&gt;/</span>
-          <h2>Estado de solicitud</h2>
+        <form className="tarjeta operacion"
+              onSubmit={(e) => ejecutar(e, { accion: 'estado_transferencia', transferencia_id: transferenciaId })}>
+          <span className="operacion-metodo mono">GET /api/v1/transferencias/&lt;id&gt;/estado/</span>
+          <h2>Consultar Estado de Transferencia</h2>
           <label>
-            ID de la solicitud *
-            <input type="number" min="1" className={errores.solicitud_id ? 'invalido' : ''}
-                   value={solicitudId} onChange={(e) => setSolicitudId(e.target.value)} />
-            {errorDe('solicitud_id')}
+            ID de movimiento *
+            <input className={`mono ${errores.transferencia_id ? 'invalido' : ''}`} maxLength={64}
+                   value={transferenciaId} onChange={(e) => setTransferenciaId(e.target.value)} />
+            {errorDe('transferencia_id')}
           </label>
-          {boton('estado', 'Consultar estado')}
+          {boton('estado_transferencia', 'Consultar')}
         </form>
       </section>
 
@@ -224,35 +238,34 @@ export default function IntegracionB2B() {
   )
 }
 
-/** Muestra la respuesta de la bodega aliada: tabla para el catálogo, JSON para lo demás. */
+/** Muestra la respuesta de BeatPay: tabla densa para la cuenta propia, JSON para lo demás. */
 function ResultadoRemoto({ resultado }) {
-  const esCatalogo = resultado.accion === 'catalogo' && Array.isArray(resultado.data)
+  const cuenta = resultado.accion === 'cuenta_propia' && resultado.ok ? resultado.data : null
   return (
     <section className="tarjeta">
       <div className="encabezado-seccion">
-        <h2>Respuesta de la bodega aliada</h2>
+        <h2>Respuesta de BeatPay Virtual</h2>
         <Badge tipo={resultado.ok ? 'ok' : 'critico'}>
           {resultado.ok ? 'OK' : 'ERROR'} · HTTP {resultado.status_remoto || 'sin respuesta'}
         </Badge>
       </div>
       {resultado.error && <p className="texto-critico">{resultado.error}</p>}
-      {esCatalogo ? (
+      {cuenta ? (
         <div className="tabla-scroll">
           <table className="tabla-densa">
             <thead>
-              <tr><th>SKU</th><th>Nombre</th><th>Categoría</th><th className="numero">Precio</th><th className="numero">Stock</th></tr>
+              <tr><th>Cuenta</th><th>Titular</th><th>Estado</th><th className="numero">Saldo disponible</th><th>Moneda</th></tr>
             </thead>
             <tbody>
-              {resultado.data.map((p, i) => (
-                <tr key={p.id ?? i}>
-                  <td className="mono">{p.sku ?? p.codigo}</td>
-                  <td>{p.nombre}</td>
-                  <td>{typeof p.categoria === 'object' ? p.categoria?.nombre : p.categoria}</td>
-                  <td className="numero mono">{p.precio ?? p.precio_unitario}</td>
-                  <td className="numero mono">{p.stock_actual ?? p.stock}</td>
-                </tr>
-              ))}
-              {resultado.data.length === 0 && <tr><td colSpan="5" className="vacio">Catálogo vacío.</td></tr>}
+              <tr>
+                <td className="mono">{cuenta.id ?? '—'}</td>
+                <td>{cuenta.titular ?? '—'}</td>
+                <td>{cuenta.estado ?? '—'}</td>
+                <td className="numero mono">
+                  {cuenta.saldo_disponible == null ? '—' : formatoCLP.format(Number(cuenta.saldo_disponible))}
+                </td>
+                <td className="mono">{cuenta.moneda}</td>
+              </tr>
             </tbody>
           </table>
         </div>

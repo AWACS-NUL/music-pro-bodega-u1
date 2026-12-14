@@ -266,7 +266,9 @@ def respuesta_falsa(status_code, data):
     return falsa
 
 
-@override_settings(PARTNER_API_URL='http://aliada.test', PARTNER_API_USER='u', PARTNER_API_PASSWORD='p')
+# La bodega aliada original publica su login en /api/v1/auth/login/ (BeatPay usa el default /api/v0/)
+@override_settings(PARTNER_API_URL='http://aliada.test', PARTNER_API_USER='u', PARTNER_API_PASSWORD='p',
+                   PARTNER_LOGIN_PATH='/api/v1/auth/login/')
 class ClienteBodegaAliadaTests(TestCase):
     """Cliente HTTP (rol Cliente): se simula la bodega aliada con unittest.mock."""
 
@@ -570,3 +572,187 @@ class ApiV0OperacionTests(APITestCase):
         self.administrador.refresh_from_db()
         self.assertTrue(self.administrador.is_active and self.administrador.is_superuser)
         self.assertEqual(self.client.patch('/api/v0/usuarios/999/', {}, format='json').status_code, 404)
+
+
+# ==================== ROL CLIENTE: BEATPAY VIRTUAL (pagos y transferencias) ====================
+
+@override_settings(PARTNER_API_URL='http://beatpay.test', PARTNER_API_USER='musicpro', PARTNER_API_PASSWORD='secreta')
+class ClienteBeatPayTests(TestCase):
+    """Métodos BeatPay de ClienteBodegaAliada: se verifican URLs y payloads exactos con unittest.mock."""
+
+    LOGIN_OK = {'access': 'token-beatpay', 'refresh': 'r'}
+    CUENTA = {'id': 'CTA-001', 'titular': 'MusicPro Bodega Central', 'estado': 'ACTIVA'}
+    SALDO = {'saldo_disponible': 1500000, 'moneda': 'CLP'}
+
+    def llamada(self, mock_request, numero):
+        """Devuelve (metodo, url, kwargs) de la llamada N a requests.request."""
+        llamada = mock_request.call_args_list[numero]
+        return llamada.args[0], llamada.args[1], llamada.kwargs
+
+    @mock.patch('api.cliente_v1.requests.request')
+    def test_login_por_defecto_en_api_v0(self, mock_request):
+        mock_request.side_effect = [respuesta_falsa(200, self.LOGIN_OK),
+                                    respuesta_falsa(200, {'id': 'X', 'valida': True})]
+        ClienteBodegaAliada().validar_cuenta('X')
+        metodo, url, kwargs = self.llamada(mock_request, 0)
+        self.assertEqual((metodo, url), ('POST', 'http://beatpay.test/api/v0/auth/login/'))
+        self.assertEqual(kwargs['json'], {'username': 'musicpro', 'password': 'secreta'})
+        # La contraseña no queda en la bitácora
+        registro = BitacoraIntegracion.objects.get(servicio='POST /api/v0/auth/login/')
+        self.assertNotIn('secreta', registro.payload_enviado)
+
+    @mock.patch('api.cliente_v1.requests.request')
+    def test_consultar_cuenta_propia_combina_cuenta_y_saldo(self, mock_request):
+        mock_request.side_effect = [respuesta_falsa(200, self.LOGIN_OK),
+                                    respuesta_falsa(200, self.CUENTA),
+                                    respuesta_falsa(200, self.SALDO)]
+        resultado = ClienteBodegaAliada().consultar_cuenta_propia()
+
+        self.assertTrue(resultado['ok'])
+        self.assertEqual(resultado['data'], {'id': 'CTA-001', 'titular': 'MusicPro Bodega Central',
+                                             'estado': 'ACTIVA', 'saldo_disponible': 1500000, 'moneda': 'CLP'})
+        self.assertEqual(self.llamada(mock_request, 1)[:2], ('GET', 'http://beatpay.test/api/v1/cuentas/propia/'))
+        metodo, url, kwargs = self.llamada(mock_request, 2)
+        self.assertEqual((metodo, url), ('GET', 'http://beatpay.test/api/v1/cuentas/propia/saldo/'))
+        self.assertEqual(kwargs['headers']['Authorization'], 'Bearer token-beatpay')
+        self.assertEqual(BitacoraIntegracion.objects.filter(direccion='saliente').count(), 3)
+
+    @mock.patch('api.cliente_v1.requests.request')
+    def test_validar_cuenta_url_y_parametro_id(self, mock_request):
+        mock_request.side_effect = [respuesta_falsa(200, self.LOGIN_OK),
+                                    respuesta_falsa(200, {'id': 'CTA-777', 'valida': True})]
+        resultado = ClienteBodegaAliada().validar_cuenta('CTA-777')
+        self.assertTrue(resultado['ok'])
+        metodo, url, kwargs = self.llamada(mock_request, 1)
+        self.assertEqual((metodo, url), ('GET', 'http://beatpay.test/api/v1/cuentas/validacion/'))
+        self.assertEqual(kwargs['params'], {'id': 'CTA-777'})  # -> ?id=CTA-777
+
+    @mock.patch('api.cliente_v1.requests.request')
+    def test_transferencia_saliente_obtiene_cuenta_origen(self, mock_request):
+        mock_request.side_effect = [respuesta_falsa(200, self.LOGIN_OK),
+                                    respuesta_falsa(200, self.CUENTA),
+                                    respuesta_falsa(201, {'id': 'MOV-9', 'estado': 'PENDIENTE'})]
+        resultado = ClienteBodegaAliada().crear_transferencia('CTA-777', 25000, 'Pago factura 15', 'MP-0001')
+
+        self.assertTrue(resultado['ok'])
+        self.assertEqual(resultado['status'], 201)
+        self.assertEqual(self.llamada(mock_request, 1)[:2], ('GET', 'http://beatpay.test/api/v1/cuentas/propia/'))
+        metodo, url, kwargs = self.llamada(mock_request, 2)
+        self.assertEqual((metodo, url), ('POST', 'http://beatpay.test/api/v1/transferencias/'))
+        self.assertEqual(kwargs['json'], {'cuenta_origen': 'CTA-001', 'cuenta_destino': 'CTA-777', 'monto': 25000,
+                                          'descripcion': 'Pago factura 15', 'identificador_externo': 'MP-0001'})
+
+    @mock.patch('api.cliente_v1.requests.request')
+    def test_transferencia_saliente_con_origen_informado_no_consulta_cuenta(self, mock_request):
+        mock_request.side_effect = [respuesta_falsa(200, self.LOGIN_OK),
+                                    respuesta_falsa(201, {'id': 'MOV-10'})]
+        ClienteBodegaAliada().crear_transferencia('CTA-777', 1000, 'd', 'MP-2', cuenta_origen='CTA-555')
+        self.assertEqual(mock_request.call_count, 2)
+        self.assertEqual(self.llamada(mock_request, 1)[2]['json']['cuenta_origen'], 'CTA-555')
+
+    @mock.patch('api.cliente_v1.requests.request')
+    def test_transferencia_entrante_url_y_payload(self, mock_request):
+        mock_request.side_effect = [respuesta_falsa(200, self.LOGIN_OK),
+                                    respuesta_falsa(201, {'id': 'MOV-11', 'estado': 'ACREDITADA'})]
+        ClienteBodegaAliada().crear_transferencia('CTA-001', 5000, 'Abono cliente', 'MP-3', modo='entrante')
+        metodo, url, kwargs = self.llamada(mock_request, 1)
+        self.assertEqual((metodo, url), ('POST', 'http://beatpay.test/api/v1/transferencias/entrantes/'))
+        self.assertEqual(kwargs['json'], {'cuenta_destino': 'CTA-001', 'monto': 5000,
+                                          'descripcion': 'Abono cliente', 'identificador_externo': 'MP-3'})
+
+    @mock.patch('api.cliente_v1.requests.request')
+    def test_consultar_estado_transferencia_url(self, mock_request):
+        mock_request.side_effect = [respuesta_falsa(200, self.LOGIN_OK),
+                                    respuesta_falsa(200, {'id': 'MOV-9', 'estado': 'COMPLETADA'})]
+        resultado = ClienteBodegaAliada().consultar_estado_transferencia('MOV-9')
+        self.assertEqual(resultado['data']['estado'], 'COMPLETADA')
+        self.assertEqual(self.llamada(mock_request, 1)[:2],
+                         ('GET', 'http://beatpay.test/api/v1/transferencias/MOV-9/estado/'))
+
+    @mock.patch('api.cliente_v1.requests.request')
+    def test_token_vencido_401_renueva_una_sola_vez(self, mock_request):
+        mock_request.side_effect = [respuesta_falsa(200, self.LOGIN_OK),
+                                    respuesta_falsa(401, {'detail': 'token expirado'}),
+                                    respuesta_falsa(200, {'access': 'token-nuevo'}),
+                                    respuesta_falsa(200, {'id': 'MOV-9', 'estado': 'COMPLETADA'})]
+        resultado = ClienteBodegaAliada().consultar_estado_transferencia('MOV-9')
+        self.assertTrue(resultado['ok'])
+        self.assertEqual(mock_request.call_count, 4)
+        self.assertEqual(self.llamada(mock_request, 3)[2]['headers']['Authorization'], 'Bearer token-nuevo')
+
+    @mock.patch('api.cliente_v1.requests.request')
+    def test_errores_http_y_red_controlados(self, mock_request):
+        for codigo in (400, 403, 404):
+            mock_request.side_effect = [respuesta_falsa(200, self.LOGIN_OK),
+                                        respuesta_falsa(codigo, {'detail': 'error'})]
+            resultado = ClienteBodegaAliada().validar_cuenta('CTA-X')
+            self.assertFalse(resultado['ok'])
+            self.assertEqual(resultado['status'], codigo)
+            self.assertIn(str(codigo), resultado['error'])
+
+        # Si la cuenta propia falla, la transferencia saliente no se envía
+        mock_request.side_effect = [respuesta_falsa(200, self.LOGIN_OK), respuesta_falsa(404, {'detail': 'x'})]
+        resultado = ClienteBodegaAliada().crear_transferencia('CTA-777', 1000, 'd', 'MP-4')
+        self.assertEqual(resultado['status'], 404)
+        self.assertEqual(mock_request.call_count, 3 * 2 + 2)
+
+        mock_request.side_effect = requests.exceptions.ConnectionError()
+        resultado = ClienteBodegaAliada().consultar_cuenta_propia()
+        self.assertEqual(resultado['status'], 0)
+        self.assertFalse(resultado['ok'])
+
+
+@override_settings(PARTNER_API_URL='http://beatpay.test', PARTNER_API_USER='u', PARTNER_API_PASSWORD='p')
+class EjecutarBeatPayTests(APITestCase):
+    """POST /api/v0/integracion/ejecutar/ con las acciones de BeatPay Virtual."""
+
+    def setUp(self):
+        User.objects.create_user('super_bp', password='Clave123!', is_staff=True)
+        r = self.client.post('/api/v0/auth/login/', {'username': 'super_bp', 'password': 'Clave123!'}, format='json')
+        self.client.credentials(HTTP_AUTHORIZATION='Bearer ' + r.data['access'])
+
+    def ejecutar(self, **datos):
+        return self.client.post('/api/v0/integracion/ejecutar/', datos, format='json')
+
+    @mock.patch('api.cliente_v1.requests.request')
+    def test_cuenta_propia_200(self, mock_request):
+        mock_request.side_effect = [respuesta_falsa(200, {'access': 't'}),
+                                    respuesta_falsa(200, {'id': 'CTA-001', 'titular': 'MusicPro', 'estado': 'ACTIVA'}),
+                                    respuesta_falsa(200, {'saldo_disponible': 990000, 'moneda': 'CLP'})]
+        r = self.ejecutar(accion='cuenta_propia')
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.data['data']['saldo_disponible'], 990000)
+
+    @mock.patch('api.cliente_v1.requests.request')
+    def test_transferir_entrante_200_y_validaciones_400(self, mock_request):
+        mock_request.side_effect = [respuesta_falsa(200, {'access': 't'}),
+                                    respuesta_falsa(201, {'id': 'MOV-1', 'estado': 'ACREDITADA'})]
+        r = self.ejecutar(accion='transferir', modo='entrante', cuenta_destino='CTA-001', monto='15000',
+                          identificador_externo='MP-10', descripcion='Abono')
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.data['status_remoto'], 201)
+        self.assertEqual(mock_request.call_args_list[1].kwargs['json']['monto'], 15000)
+
+        casos = [
+            {'accion': 'transferir', 'cuenta_destino': 'CTA-1', 'monto': '0', 'identificador_externo': 'A'},
+            {'accion': 'transferir', 'cuenta_destino': 'CTA-1', 'monto': '10.5', 'identificador_externo': 'A'},
+            {'accion': 'transferir', 'cuenta_destino': '', 'monto': '100', 'identificador_externo': 'A'},
+            {'accion': 'transferir', 'cuenta_destino': 'CTA-1', 'monto': '100', 'identificador_externo': ''},
+            {'accion': 'transferir', 'modo': 'otro', 'cuenta_destino': 'CTA-1', 'monto': '100',
+             'identificador_externo': 'A'},
+            {'accion': 'validar_cuenta', 'cuenta_id': ''},
+            {'accion': 'estado_transferencia', 'transferencia_id': '../admin'},
+        ]
+        for cuerpo in casos:
+            self.assertEqual(self.ejecutar(**cuerpo).status_code, 400, cuerpo)
+        self.assertEqual(mock_request.call_count, 2)  # los datos inválidos nunca salen hacia BeatPay
+
+    @mock.patch('api.cliente_v1.requests.request', side_effect=requests.exceptions.ConnectionError())
+    def test_beatpay_caido_502_controlado(self, mock_request):
+        for cuerpo in [{'accion': 'cuenta_propia'}, {'accion': 'validar_cuenta', 'cuenta_id': 'CTA-1'},
+                       {'accion': 'estado_transferencia', 'transferencia_id': 'MOV-1'},
+                       {'accion': 'transferir', 'cuenta_destino': 'CTA-1', 'monto': '100',
+                        'identificador_externo': 'MP-1'}]:
+            r = self.ejecutar(**cuerpo)
+            self.assertEqual(r.status_code, 502, cuerpo)
+            self.assertIn('No se pudo conectar', r.data['error'])

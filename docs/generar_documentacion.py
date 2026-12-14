@@ -6,13 +6,21 @@ Cómo funciona:
      sobre la base de datos real (db.sqlite3), usando los usuarios de crear_usuarios_demo.
   2. Todo se ejecuta dentro de una transacción que al final se revierte (rollback):
      los POST/PUT/PATCH/DELETE y los registros de bitácora NO quedan guardados.
-  3. Para el rol Cliente se ejecuta el código real de api/cliente_v1.py, pero las llamadas
-     HTTP se redirigen a nuestra propia /api/v1/ (prueba "loopback"), porque ambas bodegas
-     implementan el mismo contrato y el servidor de la bodega aliada no está disponible aquí.
+  3. Para el rol Cliente se documentan los servicios consumidos de BeatPay Virtual ejecutando
+     el código real de api/cliente_v1.py (ClienteBodegaAliada):
+       - Sin argumentos: las respuestas HTTP de BeatPay se SIMULAN con unittest.mock (ejemplos
+         con la forma del contrato), porque el servidor aliado puede no estar en línea.
+       - Con --en-vivo: se llama de verdad a PARTNER_API_URL y se guardan las respuestas REALES
+         (solo consultas: cuenta propia, saldo y validación).
+       - Con --en-vivo --transferir CUENTA MONTO: además registra una transferencia real desde
+         nuestra cuenta propia y consulta su estado (úselo solo en la prueba bilateral).
 
 Uso (desde C:\\Proyectos-Backend con el venv activo):
     python docs/generar_documentacion.py
+    python docs/generar_documentacion.py --en-vivo
+    python docs/generar_documentacion.py --en-vivo --transferir CTA-0002 1000
 """
+import argparse
 import json
 import os
 import sys
@@ -27,6 +35,7 @@ import django  # noqa: E402
 
 django.setup()
 
+from django.conf import settings  # noqa: E402
 from django.db import transaction  # noqa: E402
 from django.test.utils import setup_test_environment  # noqa: E402
 from openpyxl import Workbook  # noqa: E402
@@ -261,66 +270,127 @@ def capturar_v1_proveedor():
     return [fila + ['Funcional'] for fila in filas], sku
 
 
-# ==================== API v1 (Cliente) ====================
+# ==================== API v1 (Cliente): BEATPAY VIRTUAL ====================
 
-def capturar_v1_cliente(sku):
+# Respuestas de ejemplo con la forma del contrato BeatPay (solo se usan si NO se pide --en-vivo)
+CUENTA_SIMULADA = {'id': 'CTA-MUSICPRO', 'titular': 'MusicPro Bodega Central', 'estado': 'ACTIVA', 'moneda': 'CLP'}
+
+
+def beatpay_simulado(metodo, url, params=None, json=None, headers=None, timeout=None):
+    """Reemplaza requests.request: responde como lo haría BeatPay Virtual según la ruta."""
+    ruta = url.replace(settings.PARTNER_API_URL, '')
+    if ruta == settings.PARTNER_LOGIN_PATH:
+        codigo, datos = 200, {'access': 'eyJhbGciOiJIUzI1NiJ9.simulado', 'refresh': 'eyJ.simulado'}
+    elif ruta == '/api/v1/cuentas/propia/':
+        codigo, datos = 200, CUENTA_SIMULADA
+    elif ruta == '/api/v1/cuentas/propia/saldo/':
+        codigo, datos = 200, {'cuenta_id': 'CTA-MUSICPRO', 'saldo_disponible': 2500000, 'moneda': 'CLP'}
+    elif ruta == '/api/v1/cuentas/validacion/':
+        cuenta = str((params or {}).get('id', ''))
+        if cuenta.startswith('CTA-'):
+            codigo, datos = 200, {'id': cuenta, 'valida': True, 'estado': 'ACTIVA'}
+        else:
+            codigo, datos = 404, {'detail': 'Cuenta no encontrada.'}
+    elif ruta == '/api/v1/transferencias/':
+        codigo, datos = 201, dict(json, id='MOV-000123', estado='PENDIENTE')
+    elif ruta == '/api/v1/transferencias/entrantes/':
+        codigo, datos = 201, dict(json, id='MOV-000124', estado='ACREDITADA')
+    elif ruta.startswith('/api/v1/transferencias/') and ruta.endswith('/estado/'):
+        codigo, datos = 200, {'id': ruta.split('/')[4], 'estado': 'COMPLETADA'}
+    else:
+        codigo, datos = 404, {'detail': 'Ruta no simulada.'}
+
+    respuesta = mock.Mock()
+    respuesta.status_code = codigo
+    respuesta.json.return_value = datos
+    respuesta.text = str(datos)
+    return respuesta
+
+
+def capturar_beatpay(en_vivo=False, transferir=None):
     """
-    Ejecuta ClienteBodegaAliada (api/cliente_v1.py) redirigiendo requests.request
-    a nuestra propia API mediante APIClient (prueba loopback del contrato).
+    Ejecuta los 4 métodos BeatPay de ClienteBodegaAliada y devuelve (filas, origen_de_las_respuestas).
+    en_vivo=False                -> requests.request se reemplaza por beatpay_simulado.
+    transferir=(destino, monto)  -> en vivo, además crea una transferencia real y consulta su estado.
     """
     from api.cliente_v1 import ClienteBodegaAliada
 
-    interno = APIClient()
+    def ejecutar():
+        cliente = ClienteBodegaAliada()
+        r = {'login': cliente.autenticar()}
+        r['cuenta'] = cliente.consultar_cuenta_propia()
+        cuenta_id = (r['cuenta']['data'] or {}).get('id') or 'CTA-0001'
+        r['validar'] = cliente.validar_cuenta(cuenta_id)
+        r['validar_404'] = cliente.validar_cuenta('NO-EXISTE-999')
+        if en_vivo and not transferir:
+            return r, cuenta_id  # en vivo, sin --transferir, solo se hacen consultas
 
-    def requests_falso(metodo, url, params=None, json=None, headers=None, timeout=None):
-        ruta = url.replace(BASE, '')
-        extra = {}
-        if headers and 'Authorization' in headers:
-            extra['HTTP_AUTHORIZATION'] = headers['Authorization']
-        r = getattr(interno, metodo.lower())(ruta, data=json if json is not None else params,
-                                             format='json' if json is not None else None, **extra)
-        respuesta = mock.Mock()
-        respuesta.status_code = r.status_code
-        respuesta.json.return_value = r.data if hasattr(r, 'data') else None
-        respuesta.text = r.content.decode('utf-8', errors='replace')
-        return respuesta
+        destino, monto = transferir or ('CTA-PROVEEDOR', 15000)
+        identificador = f'DOC-EV4-{os.getpid()}'
+        r['payload_saliente'] = {'cuenta_origen': cuenta_id, 'cuenta_destino': destino, 'monto': monto,
+                                 'descripcion': 'Pago documentación EV4', 'identificador_externo': identificador}
+        r['saliente'] = cliente.crear_transferencia(destino, monto, 'Pago documentación EV4', identificador)
+        movimiento = (r['saliente']['data'] or {}).get('id')
+        r['estado'] = cliente.consultar_estado_transferencia(movimiento) if movimiento else None
+        if not en_vivo:
+            r['payload_entrante'] = {'cuenta_destino': cuenta_id, 'monto': 5000, 'descripcion': 'Abono de cliente',
+                                     'identificador_externo': 'DOC-EV4-ENT-1'}
+            r['entrante'] = cliente.crear_transferencia(cuenta_id, 5000, 'Abono de cliente', 'DOC-EV4-ENT-1',
+                                                        modo='entrante')
+        return r, cuenta_id
 
-    with mock.patch('api.cliente_v1.requests.request', side_effect=requests_falso):
-        cliente = ClienteBodegaAliada(base_url=BASE, usuario='partner_bodega', clave=CLAVE_DEMO)
-        login = cliente.autenticar()
-        productos = cliente.listar_productos(sku=sku)
-        stock = cliente.consultar_stock(sku)
-        stock_404 = cliente.consultar_stock('NO-EXISTE')
-        payload = {
-            'sistema_origen': 'MusicPro-BodegaCentral', 'referencia_externa': 'DOC-EV4-CLI-1',
-            'sucursal_codigo': 'SUC-CENTRAL', 'observaciones': 'Solicitud de reposición',
-            'items': [{'sku': sku, 'cantidad': 1}],
-        }
-        creada = cliente.crear_solicitud(payload)
-        consulta = cliente.consultar_solicitud(creada['data']['id'])
+    if en_vivo:
+        r, cuenta_id = ejecutar()
+        origen = f'real desde {settings.PARTNER_API_URL}'
+    else:
+        with mock.patch('api.cliente_v1.requests.request', side_effect=beatpay_simulado):
+            r, cuenta_id = ejecutar()
+        origen = 'simulada con unittest.mock'
 
-    def resultado(r):
-        return a_texto(r['data']) if r['ok'] else f'error: {r["error"]}'
+    def resultado(x):
+        if x is None:
+            return '(no ejecutado)'
+        return a_texto(x['data']) if x['ok'] else f'error: {x["error"]}'
 
+    def codigo(x):
+        return str(x['status']) if x else '-'
+
+    def estado(x):
+        if x is None:
+            return 'No ejecutado'
+        if x['status'] == 0:
+            return 'Sin conexión'
+        return 'Funcional' if x['ok'] else 'Con error'
+
+    login = r['login']
     login_data = tokens_cortos(login['data']) if login['ok'] else login['error']
+    base = '{PARTNER_API_URL}'
     filas = [
-        ['POST', '{PARTNER_API_URL}/api/v1/auth/login/', 'No (obtiene el token)', 'autenticar()',
-         a_texto({'username': 'partner_bodega', 'password': '********'}), a_texto(login_data),
-         str(login['status']), 'Obtener el token JWT de la bodega aliada (se reintenta una vez si vence).'],
-        ['GET', '{PARTNER_API_URL}/api/v1/productos/?sku=', 'JWT Bearer', 'listar_productos(**filtros)',
-         a_texto({'sku': sku}), resultado(productos), str(productos['status']),
-         'Consultar el catálogo de la bodega aliada.'],
-        ['GET', '{PARTNER_API_URL}/api/v1/productos/stock/?sku=', 'JWT Bearer', 'consultar_stock(sku)',
-         a_texto({'sku': sku}), resultado(stock) + '\n\nSKU inexistente:\n' + resultado(stock_404),
-         f'{stock["status"]} / {stock_404["status"]}', 'Verificar stock antes de pedir una transferencia.'],
-        ['POST', '{PARTNER_API_URL}/api/v1/solicitudes-productos/', 'JWT Bearer', 'crear_solicitud(payload)',
-         a_texto(payload), resultado(creada), str(creada['status']),
-         'Pedir productos a la bodega aliada.'],
-        ['GET', '{PARTNER_API_URL}/api/v1/solicitudes-productos/<id>/', 'JWT Bearer', 'consultar_solicitud(id)',
-         '(sin cuerpo)', resultado(consulta), str(consulta['status']),
-         'Seguir el estado de una solicitud enviada.'],
+        ['POST', base + settings.PARTNER_LOGIN_PATH, 'No (obtiene el token)', 'autenticar()',
+         a_texto({'username': settings.PARTNER_API_USER, 'password': '********'}), a_texto(login_data),
+         codigo(login), 'Obtener el token JWT "access" de BeatPay (se renueva una sola vez ante un 401).',
+         estado(login)],
+        ['GET', base + '/api/v1/cuentas/propia/ + /api/v1/cuentas/propia/saldo/', 'JWT Bearer',
+         'consultar_cuenta_propia()', '(sin cuerpo)', resultado(r['cuenta']), codigo(r['cuenta']),
+         'Cuenta asignada a MusicPro y saldo disponible (id, titular, estado, saldo_disponible, moneda).',
+         estado(r['cuenta'])],
+        ['GET', base + '/api/v1/cuentas/validacion/?id=', 'JWT Bearer', 'validar_cuenta(cuenta_id)',
+         a_texto({'id': cuenta_id}),
+         resultado(r['validar']) + '\n\nCuenta inexistente (NO-EXISTE-999):\n' + resultado(r['validar_404']),
+         f'{codigo(r["validar"])} / {codigo(r["validar_404"])}', 'Validar la cuenta destino antes de transferir.',
+         estado(r['validar'])],
+        ['POST', base + '/api/v1/transferencias/', 'JWT Bearer', 'crear_transferencia(..., modo="saliente")',
+         a_texto(r.get('payload_saliente')), resultado(r.get('saliente')), codigo(r.get('saliente')),
+         'Pago desde nuestra cuenta propia (si falta cuenta_origen se obtiene de /cuentas/propia/).',
+         estado(r.get('saliente'))],
+        ['POST', base + '/api/v1/transferencias/entrantes/', 'JWT Bearer', 'crear_transferencia(..., modo="entrante")',
+         a_texto(r.get('payload_entrante')), resultado(r.get('entrante')), codigo(r.get('entrante')),
+         'Registrar un abono entrante en la cuenta destino.', estado(r.get('entrante'))],
+        ['GET', base + '/api/v1/transferencias/<id>/estado/', 'JWT Bearer', 'consultar_estado_transferencia(id)',
+         '(sin cuerpo)', resultado(r.get('estado')), codigo(r.get('estado')),
+         'Seguir el estado del movimiento creado.', estado(r.get('estado'))],
     ]
-    return [fila + ['Funcional'] for fila in filas]
+    return filas, origen
 
 
 # ==================== EXCEL ====================
@@ -358,12 +428,20 @@ def hoja(libro, titulo, encabezados, filas, anchos, columna_estado):
 
 
 def main():
+    argumentos = argparse.ArgumentParser(description='Genera los Excel de documentación EV4.')
+    argumentos.add_argument('--en-vivo', action='store_true',
+                            help='Captura respuestas reales de BeatPay Virtual desde PARTNER_API_URL.')
+    argumentos.add_argument('--transferir', nargs=2, metavar=('CUENTA_DESTINO', 'MONTO'),
+                            help='Con --en-vivo: registra una transferencia real y consulta su estado.')
+    opciones = argumentos.parse_args()
+    transferir = (opciones.transferir[0], int(opciones.transferir[1])) if opciones.transferir else None
+
     CARPETA_DOCS.mkdir(exist_ok=True)
 
     with transaction.atomic():
         endpoints_v0, pruebas_v0 = capturar_v0()
-        proveedor_v1, sku = capturar_v1_proveedor()
-        cliente_v1 = capturar_v1_cliente(sku)
+        proveedor_v1, _sku = capturar_v1_proveedor()
+        cliente_v1, origen = capturar_beatpay(en_vivo=opciones.en_vivo, transferir=transferir)
         transaction.set_rollback(True)  # nada de lo ejecutado queda en la base de datos
 
     libro = Workbook()
@@ -386,20 +464,22 @@ def main():
           'Códigos HTTP', 'Propósito', 'Estado'],
          proveedor_v1, [9, 40, 18, 45, 70, 18, 45, 12], 7)
     hoja(libro, 'Servicios Cliente (Consumidos)',
-         ['Método', 'Endpoint de la bodega aliada', 'Autenticación', 'Método en api/cliente_v1.py',
-          'JSON enviado', 'JSON de respuesta (prueba loopback)', 'Código HTTP', 'Propósito', 'Estado'],
+         ['Método', 'Endpoint de BeatPay Virtual', 'Autenticación', 'Método en api/cliente_v1.py',
+          'JSON enviado', f'JSON de respuesta ({origen})', 'Código HTTP', 'Propósito', 'Estado'],
          cliente_v1, [9, 45, 20, 26, 45, 70, 14, 40, 12], 8)
     nota = libro['Servicios Cliente (Consumidos)']
     nota.append([])
-    nota.append(['Nota: respuestas obtenidas ejecutando el código real de ClienteBodegaAliada contra nuestra propia '
-                 '/api/v1/ (mismo contrato que la bodega aliada). Cada llamada también se registra en '
-                 'BitacoraIntegracion con dirección "saliente". Configurar PARTNER_API_URL para apuntar a la aliada.'])
+    nota.append(['Nota: sistema aliado BeatPay Virtual (pagos y transferencias). Respuestas obtenidas '
+                 'ejecutando el código real de ClienteBodegaAliada; origen: ' + origen + '. Cada llamada se '
+                 'registra en BitacoraIntegracion con dirección "saliente". Para capturar respuestas reales '
+                 'configure PARTNER_API_URL, PARTNER_LOGIN_PATH, PARTNER_API_USER y PARTNER_API_PASSWORD y '
+                 'ejecute: python docs/generar_documentacion.py --en-vivo'])
     ruta_v1 = CARPETA_DOCS / 'E4_Documentacion_Integracion_API_v1.xlsx'
     libro.save(ruta_v1)
 
     rechazadas = [p for p in pruebas_v0 if p[-1] != 'Aprobado']
     print(f'Generado: {ruta_v0}')
-    print(f'Generado: {ruta_v1}')
+    print(f'Generado: {ruta_v1}  (servicios BeatPay: respuesta {origen})')
     print(f'Pruebas v0: {len(pruebas_v0) - len(rechazadas)} aprobadas, {len(rechazadas)} rechazadas')
     for p in rechazadas:
         print('  RECHAZADA:', p[:5])

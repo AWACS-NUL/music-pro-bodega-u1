@@ -10,6 +10,8 @@ Complementa views_v0.py (autenticación y CRUD de productos) con:
     POST   /api/v0/despachos/<id>/despachar/        -> descuenta stock y la despacha     (Supervisor+)
     GET    /api/v0/integracion/bitacora/            -> últimos 25 registros + URL aliada (Supervisor+)
     POST   /api/v0/integracion/ejecutar/            -> delega en ClienteBodegaAliada     (Supervisor+)
+                                                       (BeatPay Virtual: cuenta_propia, validar_cuenta,
+                                                        transferir, estado_transferencia)
     GET    /api/v0/usuarios/                        -> cuentas paginadas (25), ?search=  (Administrador)
     POST   /api/v0/usuarios/                        -> crea cuenta (contraseña PBKDF2)   (Administrador)
     PATCH  /api/v0/usuarios/<id>/                   -> cambia rol / activa / desactiva   (Administrador)
@@ -17,6 +19,8 @@ Complementa views_v0.py (autenticación y CRUD de productos) con:
 Todas las listas usan paginación de 25 y select_related() para no saturar la memoria
 con la base de datos de más de 1.000.000 de productos.
 """
+import re
+
 from django.conf import settings
 from django.contrib.auth.models import User
 from django.contrib.auth.password_validation import validate_password
@@ -41,6 +45,10 @@ from .views_web import SISTEMA_LOCAL, como_lista
 LIMITE_CRITICOS = 8
 LIMITE_BITACORA = 25
 LIMITE_CATALOGO_REMOTO = 100
+
+# IDs de cuentas y movimientos de BeatPay: letras, números, guion y guion bajo (máx. 64)
+PATRON_ID_REMOTO = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
+MODOS_TRANSFERENCIA = ('saliente', 'entrante')
 
 
 def paginar(request, view, consulta, convertir):
@@ -301,10 +309,18 @@ class BitacoraIntegracionView(APIView):
 
 class EjecutarIntegracionView(APIView):
     """
-    POST {'accion': 'catalogo' | 'stock' | 'solicitar' | 'estado', ...}
+    POST {'accion': ..., ...}
+
+    Acciones BeatPay Virtual (prueba bilateral en vivo):
+        'cuenta_propia'                                         -> cuenta y saldo propios
+        'validar_cuenta'       {cuenta_id}                      -> valida una cuenta destino
+        'transferir'           {modo, cuenta_destino, monto, identificador_externo,
+                                descripcion, cuenta_origen?}     -> registra el pago
+        'estado_transferencia' {transferencia_id}               -> estado del movimiento
+    Acciones del contrato de bodegas (se mantienen): 'catalogo', 'stock', 'solicitar', 'estado'.
 
     Valida los datos localmente (400) y delega en ClienteBodegaAliada, que nunca lanza
-    excepciones. Si la bodega aliada responde con error o está caída se devuelve
+    excepciones. Si el aliado responde con error o está caído se devuelve
     502 Bad Gateway con el mensaje controlado: nunca un 500.
     """
     permission_classes = [IsAuthenticated, EsSupervisor]
@@ -314,7 +330,32 @@ class EjecutarIntegracionView(APIView):
         accion = str(datos.get('accion', '')).strip()
         cliente = ClienteBodegaAliada()
 
-        if accion == 'catalogo':
+        # ---------- BeatPay Virtual ----------
+        if accion == 'cuenta_propia':
+            resultado = cliente.consultar_cuenta_propia()
+
+        elif accion == 'validar_cuenta':
+            cuenta_id = str(datos.get('cuenta_id', '')).strip()
+            if not PATRON_ID_REMOTO.match(cuenta_id):
+                return Response({'cuenta_id': ['Ingrese un ID de cuenta válido (letras, números, - o _).']},
+                                status=status.HTTP_400_BAD_REQUEST)
+            resultado = cliente.validar_cuenta(cuenta_id)
+
+        elif accion == 'transferir':
+            transferencia, errores = self.armar_transferencia(datos)
+            if errores:
+                return Response(errores, status=status.HTTP_400_BAD_REQUEST)
+            resultado = cliente.crear_transferencia(**transferencia)
+
+        elif accion == 'estado_transferencia':
+            transferencia_id = str(datos.get('transferencia_id', '')).strip()
+            if not PATRON_ID_REMOTO.match(transferencia_id):
+                return Response({'transferencia_id': ['Ingrese un ID de movimiento válido.']},
+                                status=status.HTTP_400_BAD_REQUEST)
+            resultado = cliente.consultar_estado_transferencia(transferencia_id)
+
+        # ---------- Contrato de bodegas (panel anterior) ----------
+        elif accion == 'catalogo':
             resultado = cliente.listar_productos(nombre=str(datos.get('nombre', '')).strip())
             if resultado['ok']:
                 # El catálogo remoto puede venir paginado; se entregan como máximo 100 filas
@@ -341,7 +382,8 @@ class EjecutarIntegracionView(APIView):
             resultado = cliente.consultar_solicitud(int(solicitud_id))
 
         else:
-            return Response({'accion': ['Acción no reconocida. Use catalogo, stock, solicitar o estado.']},
+            return Response({'accion': ['Acción no reconocida. Use cuenta_propia, validar_cuenta, transferir, '
+                                        'estado_transferencia, catalogo, stock, solicitar o estado.']},
                             status=status.HTTP_400_BAD_REQUEST)
 
         respuesta = {
@@ -353,6 +395,45 @@ class EjecutarIntegracionView(APIView):
         }
         codigo = status.HTTP_200_OK if resultado['ok'] else status.HTTP_502_BAD_GATEWAY
         return Response(respuesta, status=codigo)
+
+    @staticmethod
+    def armar_transferencia(datos):
+        """
+        Valida el formulario de pago y devuelve (argumentos_para_crear_transferencia, errores).
+        El monto es en CLP, por eso debe ser un entero mayor a 0 (el peso chileno no usa decimales).
+        """
+        errores = {}
+        modo = str(datos.get('modo', 'saliente')).strip() or 'saliente'
+        cuenta_destino = str(datos.get('cuenta_destino', '')).strip()
+        cuenta_origen = str(datos.get('cuenta_origen', '') or '').strip() or None
+        identificador = str(datos.get('identificador_externo', '')).strip()
+        descripcion = str(datos.get('descripcion', '')).strip()[:200]
+
+        if modo not in MODOS_TRANSFERENCIA:
+            errores['modo'] = ['Modalidad inválida. Use saliente o entrante.']
+        if not PATRON_ID_REMOTO.match(cuenta_destino):
+            errores['cuenta_destino'] = ['Ingrese un ID de cuenta destino válido.']
+        if cuenta_origen and not PATRON_ID_REMOTO.match(cuenta_origen):
+            errores['cuenta_origen'] = ['ID de cuenta origen inválido.']
+        if not identificador or len(identificador) > 64:
+            errores['identificador_externo'] = ['Campo obligatorio (máximo 64 caracteres).']
+
+        monto_texto = str(datos.get('monto', '')).strip()
+        if monto_texto.isdigit() and int(monto_texto) > 0:
+            monto = int(monto_texto)
+        else:
+            monto = 0
+            errores['monto'] = ['El monto debe ser un número entero de pesos (CLP) mayor a 0.']
+
+        argumentos = {
+            'cuenta_destino': cuenta_destino,
+            'monto': monto,
+            'descripcion': descripcion,
+            'identificador_externo': identificador,
+            'cuenta_origen': cuenta_origen,
+            'modo': modo,
+        }
+        return argumentos, errores
 
     @staticmethod
     def armar_solicitud(datos):

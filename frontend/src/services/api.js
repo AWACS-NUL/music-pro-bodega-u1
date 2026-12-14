@@ -236,7 +236,7 @@ export function obtenerBitacora(direccion = '') {
   return peticion(`/integracion/bitacora/${consulta({ direccion })}`)
 }
 
-/** POST /integracion/ejecutar/ con { accion: 'catalogo' | 'stock' | 'solicitar' | 'estado', ... } */
+/** POST /integracion/ejecutar/ con { accion: 'cuenta_propia' | 'validar_cuenta' | 'transferir' | 'estado_transferencia', ... } (BeatPay Virtual) */
 export function ejecutarIntegracion(datos) {
   return peticion('/integracion/ejecutar/', { metodo: 'POST', cuerpo: datos })
 }
