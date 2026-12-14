@@ -5,7 +5,7 @@ Rutas:
     POST   /api/v0/auth/login/        -> obtiene access + refresh (AllowAny)
     POST   /api/v0/auth/refresh/      -> renueva el access token (AllowAny)
     GET    /api/v0/auth/me/           -> datos del usuario autenticado
-    GET    /api/v0/catalogos/         -> categorías, marcas, proveedores y ubicaciones (máx. 100 c/u)
+    GET    /api/v0/catalogos/         -> categorías, marcas, proveedores, ubicaciones y sucursales (máx. 100 c/u)
     GET    /api/v0/products/          -> listado paginado (25 por página), ?search=<sku o nombre>
     POST   /api/v0/products/          -> crear producto
     GET    /api/v0/products/<id>/     -> detalle
@@ -14,6 +14,9 @@ Rutas:
     DELETE /api/v0/products/<id>/     -> eliminar (solo is_staff)
 
 Códigos HTTP usados: 200, 201, 204, 400, 401, 403, 404, 409.
+
+Los endpoints de operación de la SPA (dashboard, despachos, integración y usuarios)
+están en views_operacion.py para que este archivo no crezca demasiado.
 """
 from django.db.models import ProtectedError, Q
 from django.shortcuts import get_object_or_404
@@ -24,7 +27,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
-from bodega.models import Categoria, Marca, Producto, Proveedor, UbicacionFisica
+from bodega.models import Categoria, Marca, Producto, Proveedor, SucursalDestino, UbicacionFisica
 from .serializers import ProductoAPISerializer
 
 
@@ -62,8 +65,11 @@ class MeView(APIView):
             'id': usuario.id,
             'username': usuario.username,
             'email': usuario.email,
+            'first_name': usuario.first_name,
+            'last_name': usuario.last_name,
             'rol': obtener_rol(usuario),
             'is_staff': usuario.is_staff,
+            'is_superuser': usuario.is_superuser,
         }, status=status.HTTP_200_OK)
 
 
@@ -88,12 +94,18 @@ class CatalogosView(APIView):
         # select_related('zona') porque el nombre de la ubicación incluye el código de zona
         ubicaciones = (UbicacionFisica.objects.select_related('zona')
                        .order_by('zona__codigo_zona', 'pasillo', 'estante', 'nivel')[:LIMITE_CATALOGO])
+        # Sucursales: destino de las órdenes de despacho que se crean desde la SPA
+        sucursales = SucursalDestino.objects.order_by('codigo_sucursal')[:LIMITE_CATALOGO]
 
         return Response({
             'categorias': [{'id': c.id, 'nombre': c.nombre} for c in categorias],
             'marcas': [{'id': m.id, 'nombre': m.nombre} for m in marcas],
             'proveedores': [{'id': p.id, 'nombre': p.razon_social} for p in proveedores],
             'ubicaciones': [{'id': u.id, 'nombre': str(u)} for u in ubicaciones],
+            'sucursales': [
+                {'id': s.id, 'codigo': s.codigo_sucursal, 'nombre': f'{s.codigo_sucursal} - {s.nombre}'}
+                for s in sucursales
+            ],
         }, status=status.HTTP_200_OK)
 
 

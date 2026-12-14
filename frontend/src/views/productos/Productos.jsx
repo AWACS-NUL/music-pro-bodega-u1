@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react'
-import Alerta from './Alerta.jsx'
+import Alerta from '../../components/Alerta.jsx'
 import BuscarPorId from './BuscarPorId.jsx'
 import FilaProducto from './FilaProducto.jsx'
 import FormularioProducto from './FormularioProducto.jsx'
-import { eliminarProducto, listarProductos } from '../services/api.js'
+import { eliminarProducto, listarProductos } from '../../services/api.js'
 
 const TAMANO_PAGINA = 25 // debe coincidir con PAGE_SIZE de settings.py
 
@@ -12,13 +12,15 @@ const TAMANO_PAGINA = 25 // debe coincidir con PAGE_SIZE de settings.py
  * listado paginado + buscador, consulta por ID, crear, editar (PUT),
  * stock rápido (PATCH) y eliminar (DELETE).
  */
-export default function Productos({ usuario }) {
+export default function Productos({ usuario, parametros = {} }) {
+  // El Dashboard puede abrir esta vista ya filtrada: #/productos?buscar=<SKU>
+  const busquedaInicial = parametros.buscar || ''
   // El botón Eliminar se muestra a todos a propósito: el backend decide (403 si no es staff)
   const esStaff = usuario.is_staff
   const [datos, setDatos] = useState({ count: 0, next: null, previous: null, results: [] })
   const [pagina, setPagina] = useState(1)
-  const [textoBusqueda, setTextoBusqueda] = useState('')
-  const [busquedaActiva, setBusquedaActiva] = useState('')
+  const [textoBusqueda, setTextoBusqueda] = useState(busquedaInicial)
+  const [busquedaActiva, setBusquedaActiva] = useState(busquedaInicial)
   const [cargando, setCargando] = useState(false)
   const [mensaje, setMensaje] = useState({ tipo: '', texto: '' })
 
@@ -26,7 +28,7 @@ export default function Productos({ usuario }) {
   const [formulario, setFormulario] = useState(null)
 
   useEffect(() => {
-    cargar({ busqueda: '' }, 1)
+    cargar({ busqueda: busquedaInicial }, 1)
   }, [])
 
   function mostrar(tipo, texto) {
@@ -107,7 +109,7 @@ export default function Productos({ usuario }) {
 
       <section className="tarjeta">
         <div className="encabezado-seccion">
-          <h2>Productos</h2>
+          <h2>Inventario de productos</h2>
           <button type="button" className="boton boton-primario" onClick={() => setFormulario({})}>
             + Nuevo producto
           </button>
@@ -136,7 +138,7 @@ export default function Productos({ usuario }) {
         </p>
 
         <div className="tabla-scroll">
-          <table>
+          <table className="tabla-densa">
             <thead>
               <tr>
                 <th>ID</th>

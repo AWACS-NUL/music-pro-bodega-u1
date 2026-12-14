@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
-import Alerta from './Alerta.jsx'
-import { actualizarProducto, crearProducto, obtenerCatalogos } from '../services/api.js'
+import Alerta from '../../components/Alerta.jsx'
+import { actualizarProducto, crearProducto, obtenerCatalogos } from '../../services/api.js'
 
 const VACIO = {
   codigo: '',

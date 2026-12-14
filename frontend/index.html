@@ -4,6 +4,10 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>MusicPro · Bodega Central</title>
+    <script>
+      // Aplica el tema guardado antes de que cargue React, para evitar un destello blanco
+      document.documentElement.dataset.tema = localStorage.getItem('mp-tema') === 'light' ? 'light' : 'oled-dark'
+    </script>
   </head>
   <body>
     <div id="root"></div>

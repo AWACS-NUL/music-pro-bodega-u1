@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { actualizarStock } from '../services/api.js'
+import { actualizarStock } from '../../services/api.js'
 
 const formatoCLP = new Intl.NumberFormat('es-CL', { style: 'currency', currency: 'CLP' })
 

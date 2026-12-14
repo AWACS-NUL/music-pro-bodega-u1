@@ -1,6 +1,6 @@
 import { useState } from 'react'
-import Alerta from './Alerta.jsx'
-import { obtenerProducto } from '../services/api.js'
+import Alerta from '../../components/Alerta.jsx'
+import { obtenerProducto } from '../../services/api.js'
 
 /** Consulta puntual GET /api/v0/products/<id>/ (demuestra el manejo del 404). */
 export default function BuscarPorId() {

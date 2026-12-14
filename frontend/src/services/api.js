@@ -79,6 +79,9 @@ function mensajeSegunCodigo(status, data) {
       return 'Recurso inexistente.'
     case 409:
       return `Conflicto: ${detalle || 'la operación no se puede realizar.'}`
+    case 502:
+      // El backend respondió, pero la bodega aliada falló o está caída (error controlado)
+      return (data && data.error) || 'La bodega aliada no respondió correctamente.'
     default:
       // 500 u otros: nunca se muestra el cuerpo (podría traer trazas de Django)
       return 'Ocurrió un error en el servidor. Intenta nuevamente en unos minutos.'
@@ -151,12 +154,12 @@ export async function login(username, password) {
   return datos
 }
 
-/** GET /auth/me/ -> { id, username, email, rol, is_staff } */
+/** GET /auth/me/ -> { id, username, email, first_name, last_name, rol, is_staff, is_superuser } */
 export function obtenerUsuario() {
   return peticion('/auth/me/')
 }
 
-/** GET /catalogos/ -> { categorias, marcas, proveedores, ubicaciones } */
+/** GET /catalogos/ -> { categorias, marcas, proveedores, ubicaciones, sucursales } */
 export function obtenerCatalogos() {
   return peticion('/catalogos/')
 }
@@ -191,4 +194,81 @@ export function actualizarStock(id, stockActual) {
 
 export function eliminarProducto(id) {
   return peticion(`/products/${id}/`, { metodo: 'DELETE' })
+}
+
+// ==================== OPERACIÓN DE LA SPA UNIFICADA ====================
+
+/** Arma "?clave=valor&..." omitiendo los valores vacíos. */
+function consulta(parametros) {
+  const texto = new URLSearchParams(
+    Object.entries(parametros).filter(([, valor]) => valor !== '' && valor !== null && valor !== undefined),
+  ).toString()
+  return texto ? `?${texto}` : ''
+}
+
+/** GET /dashboard/ -> KPIs y los 8 productos más críticos. */
+export function obtenerDashboard() {
+  return peticion('/dashboard/')
+}
+
+/** GET /despachos/ paginado (25). Acepta URL next/previous de DRF o filtro de estado. */
+export function listarDespachos({ url = null, estado = '' } = {}) {
+  if (url) return peticion(url)
+  return peticion(`/despachos/${consulta({ estado })}`)
+}
+
+export function obtenerDespacho(id) {
+  return peticion(`/despachos/${id}/`)
+}
+
+/** POST /despachos/ con { numero_guia?, sucursal_destino, items: [{ sku, cantidad }] } */
+export function crearDespacho(datos) {
+  return peticion('/despachos/', { metodo: 'POST', cuerpo: datos })
+}
+
+/** POST /despachos/<id>/despachar/ (solo Supervisor/Administrador): descuenta el stock. */
+export function procesarDespacho(id) {
+  return peticion(`/despachos/${id}/despachar/`, { metodo: 'POST' })
+}
+
+/** GET /integracion/bitacora/ -> { partner_api_url, registros: [...] } */
+export function obtenerBitacora(direccion = '') {
+  return peticion(`/integracion/bitacora/${consulta({ direccion })}`)
+}
+
+/** POST /integracion/ejecutar/ con { accion: 'catalogo' | 'stock' | 'solicitar' | 'estado', ... } */
+export function ejecutarIntegracion(datos) {
+  return peticion('/integracion/ejecutar/', { metodo: 'POST', cuerpo: datos })
+}
+
+/** GET /usuarios/ paginado (solo Administrador). */
+export function listarUsuarios({ url = null, busqueda = '' } = {}) {
+  if (url) return peticion(url)
+  return peticion(`/usuarios/${consulta({ search: busqueda })}`)
+}
+
+/** POST /usuarios/ con { username, password, email, first_name, last_name, rol } */
+export function crearUsuario(datos) {
+  return peticion('/usuarios/', { metodo: 'POST', cuerpo: datos })
+}
+
+/** PATCH /usuarios/<id>/ con { rol } y/o { is_active } */
+export function actualizarUsuario(id, cambios) {
+  return peticion(`/usuarios/${id}/`, { metodo: 'PATCH', cuerpo: cambios })
+}
+
+/**
+ * Lee la fecha de expiración (exp) del access token guardado.
+ * El payload de un JWT es JSON en base64url: no se valida aquí, solo se muestra en la telemetría.
+ */
+export function expiracionToken() {
+  const access = localStorage.getItem(CLAVE_ACCESS)
+  if (!access) return null
+  try {
+    const base64 = access.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')
+    const payload = JSON.parse(atob(base64))
+    return payload.exp ? new Date(payload.exp * 1000) : null
+  } catch {
+    return null
+  }
 }

@@ -366,3 +366,207 @@ class PanelIntegracionTests(TestCase):
         r = self.client.post('/bodega/integracion/', {'accion': 'catalogo'})
         self.assertEqual(r.status_code, 200)
         self.assertContains(r, 'No se pudo conectar')
+
+
+# ==================== API v0: OPERACIÓN DE LA SPA UNIFICADA ====================
+
+class ApiV0OperacionTests(APITestCase):
+    """Dashboard, despachos, integración y usuarios con los 3 niveles jerárquicos."""
+
+    def setUp(self):
+        self.administrador = User.objects.create_user('jefe_test', password='Clave123!',
+                                                      is_staff=True, is_superuser=True)
+        self.supervisor = User.objects.create_user('super_test', password='Clave123!', is_staff=True)
+        self.operador = User.objects.create_user('opera_test', password='Clave123!')
+        categoria = Categoria.objects.create(nombre='Guitarras')
+        marca = Marca.objects.create(nombre='Fender')
+        self.guitarra = Producto.objects.create(
+            codigo='GT-001', nombre='Stratocaster', categoria=categoria, marca=marca,
+            precio_unitario=500000, stock_actual=5, stock_minimo=2,
+        )
+        self.critico = Producto.objects.create(
+            codigo='GT-002', nombre='Telecaster', categoria=categoria, marca=marca,
+            precio_unitario=450000, stock_actual=1, stock_minimo=3,
+        )
+        self.sucursal = SucursalDestino.objects.create(codigo_sucursal='S1', nombre='Centro', direccion='X')
+
+    def autenticar(self, username):
+        r = self.client.post('/api/v0/auth/login/',
+                             {'username': username, 'password': 'Clave123!'}, format='json')
+        self.assertEqual(r.status_code, 200)
+        self.client.credentials(HTTP_AUTHORIZATION='Bearer ' + r.data['access'])
+
+    def crear_orden(self, cantidad):
+        return self.client.post('/api/v0/despachos/', {
+            'sucursal_destino': self.sucursal.id,
+            'items': [{'sku': 'GT-001', 'cantidad': cantidad}],
+        }, format='json')
+
+    # ---------- auth/me y catálogos ----------
+
+    def test_me_devuelve_rol_y_flags(self):
+        self.autenticar('jefe_test')
+        r = self.client.get('/api/v0/auth/me/')
+        for clave in ['id', 'username', 'email', 'first_name', 'last_name', 'rol', 'is_staff', 'is_superuser']:
+            self.assertIn(clave, r.data)
+        self.assertEqual(r.data['rol'], 'administrador')
+        self.autenticar('opera_test')
+        self.assertEqual(self.client.get('/api/v0/auth/me/').data['rol'], 'operador')
+
+    def test_catalogos_incluye_sucursales(self):
+        self.autenticar('opera_test')
+        r = self.client.get('/api/v0/catalogos/')
+        self.assertEqual(r.data['sucursales'][0]['id'], self.sucursal.id)
+        self.assertEqual(r.data['sucursales'][0]['codigo'], 'S1')
+
+    # ---------- dashboard ----------
+
+    def test_dashboard_kpis(self):
+        self.assertEqual(self.client.get('/api/v0/dashboard/').status_code, 401)
+        self.autenticar('opera_test')
+        r = self.client.get('/api/v0/dashboard/')
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.data['total_productos'], 2)
+        self.assertEqual(r.data['productos_stock_critico'], 1)
+        self.assertEqual(r.data['ordenes_pendientes'], 0)
+        self.assertEqual(r.data['total_usuarios'], 3)
+        self.assertEqual(r.data['productos_criticos'][0]['sku'], 'GT-002')
+
+    # ---------- despachos ----------
+
+    def test_crear_listar_y_detalle_de_orden(self):
+        self.autenticar('opera_test')
+        r = self.crear_orden(2)
+        self.assertEqual(r.status_code, 201)
+        self.assertEqual(r.data['estado'], 'PENDIENTE')
+        self.guitarra.refresh_from_db()
+        self.assertEqual(self.guitarra.stock_actual, 5)  # crear NO descuenta stock
+
+        r = self.client.get('/api/v0/despachos/?estado=pendiente')
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.data['count'], 1)
+        self.assertEqual(r.data['results'][0]['total_unidades'], 2)
+        orden_id = r.data['results'][0]['id']
+        self.assertEqual(self.client.get(f'/api/v0/despachos/{orden_id}/').data['items'][0]['sku'], 'GT-001')
+        self.assertEqual(self.client.get('/api/v0/despachos/999/').status_code, 404)
+
+    def test_crear_orden_invalida_400_y_guia_duplicada_409(self):
+        self.autenticar('opera_test')
+        r = self.client.post('/api/v0/despachos/', {'sucursal_destino': 999, 'items': [
+            {'sku': 'NO-EXISTE', 'cantidad': 1}, {'sku': 'GT-001', 'cantidad': 0}]}, format='json')
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('sucursal_destino', r.data)
+        self.assertEqual(len(r.data['items']), 2)
+        datos = {'numero_guia': 'G-9', 'sucursal_destino': self.sucursal.id,
+                 'items': [{'sku': 'GT-001', 'cantidad': 1}]}
+        self.assertEqual(self.client.post('/api/v0/despachos/', datos, format='json').status_code, 201)
+        self.assertEqual(self.client.post('/api/v0/despachos/', datos, format='json').status_code, 409)
+
+    def test_despachar_descuenta_stock_y_solo_staff(self):
+        self.autenticar('opera_test')
+        orden_id = self.crear_orden(3).data['id']
+        self.assertEqual(self.client.post(f'/api/v0/despachos/{orden_id}/despachar/').status_code, 403)
+
+        self.autenticar('super_test')
+        r = self.client.post(f'/api/v0/despachos/{orden_id}/despachar/')
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.data['estado'], 'DESPACHADO')
+        self.guitarra.refresh_from_db()
+        self.assertEqual(self.guitarra.stock_actual, 2)
+        # Despachar dos veces la misma orden es un conflicto
+        self.assertEqual(self.client.post(f'/api/v0/despachos/{orden_id}/despachar/').status_code, 409)
+
+    def test_despachar_sin_stock_400_sin_cambios(self):
+        self.autenticar('super_test')
+        orden_id = self.crear_orden(50).data['id']
+        r = self.client.post(f'/api/v0/despachos/{orden_id}/despachar/')
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('GT-001', r.data['items'][0])
+        self.guitarra.refresh_from_db()
+        self.assertEqual(self.guitarra.stock_actual, 5)
+        self.assertEqual(OrdenDespacho.objects.get(pk=orden_id).estado, 'PENDIENTE')
+
+    # ---------- integración ----------
+
+    def test_integracion_solo_supervisor_o_admin(self):
+        self.autenticar('opera_test')
+        self.assertEqual(self.client.get('/api/v0/integracion/bitacora/').status_code, 403)
+        self.assertEqual(self.client.post('/api/v0/integracion/ejecutar/',
+                                          {'accion': 'catalogo'}, format='json').status_code, 403)
+        BitacoraIntegracion.registrar('entrante', 'GET /api/v1/productos/', 'aliada', 200)
+        self.autenticar('super_test')
+        r = self.client.get('/api/v0/integracion/bitacora/')
+        self.assertEqual(r.status_code, 200)
+        self.assertIn('partner_api_url', r.data)
+        self.assertEqual(len(r.data['registros']), 1)
+
+    @override_settings(PARTNER_API_URL='http://aliada.test', PARTNER_API_USER='u', PARTNER_API_PASSWORD='p')
+    @mock.patch('api.cliente_v1.requests.request')
+    def test_ejecutar_stock_delegando_en_el_cliente(self, mock_request):
+        mock_request.side_effect = [
+            respuesta_falsa(200, {'access': 't'}),
+            respuesta_falsa(200, {'sku': 'X-1', 'stock_actual': 7}),
+        ]
+        self.autenticar('super_test')
+        r = self.client.post('/api/v0/integracion/ejecutar/', {'accion': 'stock', 'sku': 'X-1'}, format='json')
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.data['ok'])
+        self.assertEqual(r.data['data']['stock_actual'], 7)
+        self.assertEqual(BitacoraIntegracion.objects.filter(direccion='saliente').count(), 2)
+
+    @mock.patch('api.cliente_v1.requests.request', side_effect=requests.exceptions.ConnectionError())
+    def test_ejecutar_aliada_caida_502_y_validaciones_400(self, mock_request):
+        self.autenticar('jefe_test')
+        r = self.client.post('/api/v0/integracion/ejecutar/', {'accion': 'catalogo'}, format='json')
+        self.assertEqual(r.status_code, 502)
+        self.assertFalse(r.data['ok'])
+        self.assertIn('No se pudo conectar', r.data['error'])
+        for cuerpo in [{'accion': 'otra'}, {'accion': 'stock'}, {'accion': 'estado', 'solicitud_id': 'x'},
+                       {'accion': 'solicitar', 'items': []}]:
+            self.assertEqual(self.client.post('/api/v0/integracion/ejecutar/', cuerpo,
+                                              format='json').status_code, 400, cuerpo)
+
+    # ---------- usuarios ----------
+
+    def test_usuarios_solo_administrador(self):
+        for username in ['opera_test', 'super_test']:
+            self.autenticar(username)
+            self.assertEqual(self.client.get('/api/v0/usuarios/').status_code, 403)
+            self.assertEqual(self.client.patch(f'/api/v0/usuarios/{self.operador.id}/',
+                                               {'is_active': False}, format='json').status_code, 403)
+        self.autenticar('jefe_test')
+        r = self.client.get('/api/v0/usuarios/')
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.data['count'], 3)
+
+    def test_crear_usuario_con_hash_y_validaciones(self):
+        self.autenticar('jefe_test')
+        r = self.client.post('/api/v0/usuarios/', {'username': 'nuevo', 'password': '123'}, format='json')
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('password', r.data)
+        r = self.client.post('/api/v0/usuarios/', {'username': 'nuevo', 'password': 'Bodega#2026x',
+                                                   'rol': 'supervisor'}, format='json')
+        self.assertEqual(r.status_code, 201)
+        self.assertEqual(r.data['rol'], 'supervisor')
+        usuario = User.objects.get(username='nuevo')
+        self.assertTrue(usuario.password.startswith('pbkdf2_sha256$'))
+        self.assertTrue(usuario.check_password('Bodega#2026x'))
+        r = self.client.post('/api/v0/usuarios/', {'username': 'NUEVO', 'password': 'Bodega#2026x'}, format='json')
+        self.assertEqual(r.status_code, 409)
+
+    def test_patch_rol_activo_y_proteccion_propia(self):
+        self.autenticar('jefe_test')
+        url = f'/api/v0/usuarios/{self.operador.id}/'
+        r = self.client.patch(url, {'rol': 'supervisor', 'is_active': False}, format='json')
+        self.assertEqual(r.status_code, 200)
+        self.operador.refresh_from_db()
+        self.assertTrue(self.operador.is_staff)
+        self.assertFalse(self.operador.is_active)
+        self.assertEqual(self.client.patch(url, {'rol': 'jefe'}, format='json').status_code, 400)
+
+        propio = f'/api/v0/usuarios/{self.administrador.id}/'
+        self.assertEqual(self.client.patch(propio, {'is_active': False}, format='json').status_code, 400)
+        self.assertEqual(self.client.patch(propio, {'rol': 'operador'}, format='json').status_code, 400)
+        self.administrador.refresh_from_db()
+        self.assertTrue(self.administrador.is_active and self.administrador.is_superuser)
+        self.assertEqual(self.client.patch('/api/v0/usuarios/999/', {}, format='json').status_code, 404)
