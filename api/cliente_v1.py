@@ -32,7 +32,7 @@ class ClienteBodegaAliada:
         self.base_url = (base_url or settings.PARTNER_API_URL).rstrip('/')
         self.usuario = usuario or settings.PARTNER_API_USER
         self.clave = clave or settings.PARTNER_API_PASSWORD
-        self.login_path = login_path or settings.PARTNER_LOGIN_PATH
+        self.login_path = login_path or getattr(settings, 'PARTNER_LOGIN_PATH', '/api/v0/auth/login/')
         self.token = None
 
     # ---------- Núcleo: una sola función hace todas las llamadas HTTP ----------

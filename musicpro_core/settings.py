@@ -172,13 +172,15 @@ SIMPLE_JWT = {
 }
 
 
-# Integración con el sistema aliado (API Externa Bilateral /api/v1/) - rol CLIENTE
-# Para la prueba bilateral en vivo el aliado es "BeatPay Virtual" (pagos y transferencias).
+# Integración con la bodega aliada (API Externa Bilateral /api/v1/)
 # Se leen desde variables de entorno; los valores por defecto sirven para pruebas locales
-# (el aliado corriendo en el puerto 8001 de la misma máquina).
-#   PARTNER_LOGIN_PATH: ruta del login JWT del aliado (BeatPay la publica en /api/v0/auth/login/).
+# (la bodega aliada corriendo en el puerto 8001 de la misma máquina).
 
 PARTNER_API_URL = os.environ.get('PARTNER_API_URL', 'http://127.0.0.1:8001').rstrip('/')
 PARTNER_API_USER = os.environ.get('PARTNER_API_USER', 'partner_bodega')
 PARTNER_API_PASSWORD = os.environ.get('PARTNER_API_PASSWORD', 'MusicPro2026!')
+
 PARTNER_LOGIN_PATH = os.environ.get('PARTNER_LOGIN_PATH', '/api/v0/auth/login/')
+
+_hosts_env = os.environ.get('ALLOWED_HOSTS', '')
+ALLOWED_HOSTS = [h.strip() for h in _hosts_env.split(',') if h.strip()] if _hosts_env else ['localhost', '127.0.0.1', '[::1]']
